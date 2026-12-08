@@ -482,7 +482,7 @@ int main(void)
 {
     struct npui u;
     struct npui_view v;
-    char t[1024], a[64];
+    char t[1024];
 
     memset(&v, 0, sizeof v);
     v.my_port = -1;
@@ -557,32 +557,44 @@ int main(void)
     CHECK(strstr(t, "> Enter an address"));     /* the last is a saved host: not repeated */
     text_ok(&u, &v);
 
-    /* the address editor */
+    /* the address field: starts from the last address */
     CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_NONE && u.screen == NPUI_ADDR);
-    npui_addr(&u, a, sizeof a);
-    CHECK(!strcmp(a, "0.0.0.0"));                 /* the last had a port: not prefilled */
-    CHECK(npui_addr_set(&u, "10.0.0.5") == 1);
-    CHECK(npui_addr_set(&u, "10.0.0.256") == 0);
-    CHECK(npui_addr_set(&u, "10.0.0.5x") == 0);
-    npui_addr(&u, a, sizeof a);
-    CHECK(!strcmp(a, "10.0.0.5"));
-    u.addr_cur = 0;
-    npui_key(&u, NPUI_UP, &v);                    /* 110.000.000.005 */
-    npui_key(&u, NPUI_LEFT, &v);                  /* wraps to the last digit */
-    CHECK(u.addr_cur == 11);
-    npui_key(&u, NPUI_DOWN, &v);                  /* 5 -> 4 */
-    npui_key(&u, NPUI_RIGHT, &v);
-    CHECK(u.addr_cur == 0);
+    CHECK(!strcmp(u.text, "192.168.1.20:27016"));
     npui_text(&u, &v, t, sizeof t);
-    CHECK(strstr(t, "[1]10.000.000.004"));
+    CHECK(strstr(t, "  192.168.1.20:27016_") && strstr(t, "Ctrl+V"));
     text_ok(&u, &v);
-    npui_addr(&u, a, sizeof a);
-    CHECK(!strcmp(a, "110.0.0.4"));
-    npui_key(&u, NPUI_UP, &v); npui_key(&u, NPUI_UP, &v);    /* 310: over 255 */
+    /* typed: address characters only, Backspace one at a time */
+    u.text[0] = '\0';
+    CHECK(npui_type(&u, "127.0.0.1") == 9 && !strcmp(u.text, "127.0.0.1"));
+    CHECK(npui_type(&u, " !\xc3\xa9") == 0 && !strcmp(u.text, "127.0.0.1"));
+    npui_erase(&u);
+    CHECK(!strcmp(u.text, "127.0.0."));
+    CHECK(npui_type(&u, "2") == 1);
+    /* the pad: pick, add, erase */
+    CHECK(u.pick == 0);
+    npui_key(&u, NPUI_DOWN, &v);                  /* wraps to the last pick */
+    CHECK(NPUI_PICK[u.pick] == '-');
+    npui_key(&u, NPUI_UP, &v);
+    npui_key(&u, NPUI_UP, &v);                    /* '1' */
+    npui_key(&u, NPUI_RIGHT, &v);
+    CHECK(!strcmp(u.text, "127.0.0.21"));
+    npui_key(&u, NPUI_LEFT, &v);
+    CHECK(!strcmp(u.text, "127.0.0.2"));
     npui_text(&u, &v, t, sizeof t);
-    CHECK(strstr(t, "over 255"));
-    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_NONE && u.screen == NPUI_ADDR);
-    u.digits[0] = '0';                            /* back to 010: under 255 again */
+    CHECK(strstr(t, "pick [1]"));
+    text_ok(&u, &v);
+    /* paste: the first line, trimmed, replaces the field; junk leaves it */
+    CHECK(npui_paste(&u, "  10.0.0.4 \r\nsecond line") == 8 && !strcmp(u.text, "10.0.0.4"));
+    CHECK(npui_paste(&u, "not an address!") == 0 && !strcmp(u.text, "10.0.0.4"));
+    CHECK(npui_paste(&u, "   ") == 0 && !strcmp(u.text, "10.0.0.4"));
+    CHECK(npui_paste(&u, "[::1]:27015") == 11 && !strcmp(u.text, "[::1]:27015"));
+    CHECK(npui_paste(&u, "my-box.lan") == 10);
+    /* the field's size holds */
+    for (int i = 0; i < 200; i++) npui_type(&u, "9");
+    CHECK(strlen(u.text) == NPUI_ADDR_LEN - 1);
+    u.text[0] = '\0';
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_NONE && u.screen == NPUI_ADDR);   /* empty */
+    npui_type(&u, "10.0.0.4");
     CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_JOIN && !strcmp(u.target, "10.0.0.4"));
     CHECK(!strcmp(u.last, "10.0.0.4"));
     npui_key(&u, NPUI_BACK, &v);                  /* cancel: back to JOIN */
@@ -592,6 +604,16 @@ int main(void)
     CHECK(strstr(t, "> Last: 10.0.0.4"));
     CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_JOIN && !strcmp(u.target, "10.0.0.4"));
     CHECK(npui_started(&u) == 1);                 /* the host started: JOINING closes */
+
+    /* no last: the field starts from the first saved host */
+    {
+        struct npui w;
+        npui_init(&w, "Me=127.0.0.1");
+        npui_open(&w, NPUI_JOIN);
+        npui_key(&w, NPUI_DOWN, &v);              /* "Enter an address" */
+        CHECK(npui_key(&w, NPUI_OK, &v) == NPUI_C_NONE && w.screen == NPUI_ADDR);
+        CHECK(!strcmp(w.text, "127.0.0.1"));
+    }
 
     /* the session menu */
     npui_open(&u, NPUI_SESSION);

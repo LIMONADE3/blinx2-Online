@@ -19,9 +19,13 @@ One player hosts, the others join. Everyone needs the same build.
      least one other player is in, press A to start. Everyone's card
      closes at once and the VS screens go on together.
    - **Join**: pick a saved host (below), the last address you joined, or
-     **Enter an address**: D-pad up and down change a digit, left and
-     right move between digits, A connects. Then wait for the host to
-     start; B leaves.
+     **Enter an address**. The field starts with the last address (or
+     the first saved host). Type the address on the keyboard (a name, an
+     IP, `address:port`, or `[IPv6]:port`), or paste it with Ctrl+V;
+     Backspace erases, Enter joins, Esc goes back. The keyboard types
+     there instead of driving player 1. On a pad: up and down pick the
+     next character, right adds it, left erases, A joins. Then wait for
+     the host to start; B leaves.
 3. Each machine uses one controller (or the keyboard), as if it were
    player 1's; the game puts it on that machine's player. Every machine
    sees every player's presses in the menus, so pick characters and the

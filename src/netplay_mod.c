@@ -56,6 +56,24 @@
 #include "netplay_pad.h"
 #include "netplay_proto.h"
 #include "netplay_ui.h"
+#if defined(__has_include)
+#  if __has_include("text_input.h") && __has_include("keyboard.h")
+#    include "text_input.h"     /* typed characters, as the menu's text fields */
+#    include "keyboard.h"       /* held keys; keyboard-as-pad off while typing */
+#    define NETPLAY_TYPING 1
+#  endif
+#  if !defined(_WIN32) && __has_include(<SDL3/SDL_clipboard.h>)
+#    include <SDL3/SDL_clipboard.h>
+#    include <SDL3/SDL_stdinc.h>
+#    define NETPLAY_SDL_CLIPBOARD 1
+#  endif
+#endif
+#ifdef _WIN32
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  include <windows.h>
+#endif
 
 #define VA_PLAYERS       0x00CD2440u    /* player records, NP_RECORD each */
 #define VA_PLAYER_UPDATE 0x00176150u    /* ent_player_update(player), every frame */
@@ -456,6 +474,123 @@ static void keys_arm(void)
         s_key_held[i] = down[i] ? -1 : 0;
 }
 
+/* ── typing an address ───────────────────────────────────────────────────
+ *
+ * While the address field is open the keyboard types: the toolkit's text
+ * queue (as the menu's text fields) gives the characters, the keys stop
+ * driving pad 1, and Backspace, Enter, Esc, the arrows and Ctrl+V are read
+ * as held keys in the game's window. The pad keeps its controls. */
+
+#define VK_BACKSPACE_ 0x08
+#define VK_ENTER_     0x0D
+#define VK_CTRL_      0x11
+#define VK_ESC_       0x1B
+#define VK_LEFT_      0x25
+#define VK_UP_        0x26
+#define VK_RIGHT_     0x27
+#define VK_DOWN_      0x28
+#define VK_V_         0x56
+
+static int s_typing, s_kb_was;
+static int s_vk_held[256];
+
+/* The clipboard's text as UTF-8, or 0. */
+static int clipboard_text(char *out, size_t cap)
+{
+    (void)cap;
+    out[0] = '\0';
+#ifdef _WIN32
+    if (!OpenClipboard(NULL))
+        return 0;
+    {
+        HANDLE h = GetClipboardData(CF_UNICODETEXT);
+        const wchar_t *w = h ? (const wchar_t *)GlobalLock(h) : NULL;
+        if (w) {
+            int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)cap, NULL, NULL);
+            if (n <= 0)
+                out[0] = '\0';
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+#elif defined(NETPLAY_SDL_CLIPBOARD)
+    {
+        char *t = SDL_GetClipboardText();
+        if (t) {
+            snprintf(out, cap, "%s", t);
+            SDL_free(t);
+        }
+    }
+#endif
+    return out[0] != '\0';
+}
+
+static void typing(int on)
+{
+#ifdef NETPLAY_TYPING
+    if (on == s_typing)
+        return;
+    s_typing = on;
+    if (on) {
+        s_kb_was = xbox_InputKeyboardOn();
+        xbox_InputKeyboardEnable(0);
+        xbox_InputTextBegin(0, 0, 1, 1);
+        for (int i = 0; i < 256; i++)
+            s_vk_held[i] = xbox_FramebufferKeyDown(i);  /* a held key waits */
+    } else {
+        xbox_InputTextEnd();
+        xbox_InputKeyboardEnable(s_kb_was);
+    }
+#else
+    (void)on;
+#endif
+}
+
+#ifdef NETPLAY_TYPING
+static int vk_edge(int vk)
+{
+    int down = xbox_FramebufferKeyDown(vk) != 0, edge = down && !s_vk_held[vk];
+
+    s_vk_held[vk] = down;
+    return edge;
+}
+#endif
+
+/* This frame's typing into the address field; returns a key the field
+ * should also see (Enter, Esc, the arrows), or NPUI_NONE. */
+static int typing_frame(void)
+{
+    int key = NPUI_NONE;
+#ifdef NETPLAY_TYPING
+    char ch[8], clip[NPUI_ADDR_LEN * 2];
+    int ctrl = xbox_FramebufferKeyDown(VK_CTRL_) != 0;
+
+    while (xbox_InputTextPop(ch, sizeof ch) > 0)
+        npui_type(&s_ui, ch);
+    if (vk_edge(VK_BACKSPACE_))
+        npui_erase(&s_ui);
+    if (vk_edge(VK_V_) && ctrl) {
+        if (!clipboard_text(clip, sizeof clip))
+            s_api->log(&s_mod, "paste: the clipboard has no text");
+        else if (!npui_paste(&s_ui, clip))
+            s_api->log(&s_mod, "paste: the clipboard's text is not an address");
+    }
+    if (vk_edge(VK_ENTER_))
+        key = NPUI_OK;
+    if (vk_edge(VK_ESC_))
+        key = NPUI_BACK;
+    if (vk_edge(VK_LEFT_))
+        key = NPUI_LEFT;
+    if (vk_edge(VK_RIGHT_))
+        key = NPUI_RIGHT;
+    if (vk_edge(VK_UP_))
+        key = NPUI_UP;
+    if (vk_edge(VK_DOWN_))
+        key = NPUI_DOWN;
+#endif
+    return key;
+}
+
 static int key_next(void)
 {
     int down[N_KEYS], key = NPUI_NONE;
@@ -525,6 +660,7 @@ static void menu_open(int screen)
 
 static void menu_closed(void)
 {
+    typing(0);
     capture(0);
     s_api->log(&s_mod, "menu closed");
 }
@@ -711,8 +847,25 @@ static void on_frame(void *user)
         watch_vs(team);
     if (s_ui.screen != NPUI_CLOSED) {
         struct npui_view v;
+        int key;
+
         view_of_session(&v);
-        run(npui_key(&s_ui, key_next(), &v));
+        typing(s_ui.screen == NPUI_ADDR);
+        key = s_ui.screen == NPUI_ADDR ? typing_frame() : NPUI_NONE;
+#ifdef NETPLAY_TYPING
+        /* Elsewhere the keys drive pad 1, where Esc is START like Enter:
+         * read Esc itself as Back, and drop the START it also made. */
+        if (s_ui.screen != NPUI_ADDR && vk_edge(VK_ESC_)) {
+            key = NPUI_BACK;
+            s_key_held[4] = -1;
+        }
+#endif
+        if (key == NPUI_NONE)
+            key = key_next();
+        else
+            (void)key_next();   /* the pad's edges move on all the same */
+        run(npui_key(&s_ui, key, &v));
+        typing(s_ui.screen == NPUI_ADDR);
         if (s_ui.screen == NPUI_JOINING && np_started() && npui_started(&s_ui)) {
             toast("Online VS: %s", "the host started");
             menu_closed();

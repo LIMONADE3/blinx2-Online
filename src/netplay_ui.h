@@ -10,7 +10,8 @@
  *   HOST     the host's lobby: who is in; OK starts with 2 or more.
  *   JOIN     the saved hosts (mods."netplay.hosts"), the last address,
  *            and "Enter an address".
- *   ADDR     the address editor: an IPv4 address, a digit at a time.
+ *   ADDR     the address field: typed on the keyboard (or pasted), or
+ *            built on the pad a character at a time.
  *   JOINING  connecting, then waiting for the host to start.
  *   SESSION  the hotkey in a session: Resume / Leave the online game.
  */
@@ -48,6 +49,7 @@ enum npui_cmd {
 #define NPUI_HOSTS     8
 #define NPUI_ADDR_LEN  128
 #define NPUI_NAME      16
+#define NPUI_PICK      "0123456789.:abcdefghijklmnopqrstuvwxyz-"
 
 /* The session as the card shows it (netplay_mod.c fills it each frame). */
 struct npui_view {
@@ -67,9 +69,10 @@ struct npui {
     char host_addr[NPUI_HOSTS][NPUI_ADDR_LEN];
     int n_hosts;
     char last[NPUI_ADDR_LEN];
-    /* ADDR: twelve digits, three per part; the one at addr_cur is edited. */
-    char digits[12];
-    int addr_cur;
+    /* ADDR: the text typed so far, and the pad's next character (an index
+     * into NPUI_PICK). */
+    char text[NPUI_ADDR_LEN];
+    int pick;
     /* The address a JOIN command connects to. */
     char target[NPUI_ADDR_LEN];
 };
@@ -93,11 +96,16 @@ int npui_started(struct npui *u);
  * bytes, with {ctl:ok} and {ctl:back} tokens for the keys. */
 void npui_text(const struct npui *u, const struct npui_view *v, char *out, size_t cap);
 
-/* "192.168.001.020" from the editor's digits, as typed; "192.168.1.20"
- * as an address (leading zeros dropped). */
-void npui_addr(const struct npui *u, char *out, size_t cap);
+/* ADDR: typed text (UTF-8 from the keyboard). Keeps the characters an
+ * address can hold (letters, digits, . : - [ ]), up to the field's size;
+ * returns how many it kept. */
+int npui_type(struct npui *u, const char *utf8);
 
-/* The editor from an IPv4 address ("10.0.0.5"); 0 leaves it at zeros. */
-int npui_addr_set(struct npui *u, const char *ipv4);
+/* ADDR: Backspace, one character. */
+void npui_erase(struct npui *u);
+
+/* ADDR: the clipboard's text: its first line, trimmed, in place of what
+ * was typed. Returns the characters kept (0: nothing address-like). */
+int npui_paste(struct npui *u, const char *text);
 
 #endif

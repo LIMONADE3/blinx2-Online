@@ -34,7 +34,6 @@ int npui_init(struct npui *u, const char *hosts)
     const char *s = hosts;
 
     memset(u, 0, sizeof *u);
-    memset(u->digits, '0', sizeof u->digits);
     while (s && *s && u->n_hosts < NPUI_HOSTS) {
         const char *end = strchr(s, ','), *eq, *a;
         size_t n;
@@ -102,42 +101,60 @@ static int players(const struct npui_view *v)
     return n;
 }
 
-void npui_addr(const struct npui *u, char *out, size_t cap)
+static int addr_char(unsigned char c)
 {
-    snprintf(out, cap, "%d.%d.%d.%d",
-             (u->digits[0] - '0') * 100 + (u->digits[1] - '0') * 10 + (u->digits[2] - '0'),
-             (u->digits[3] - '0') * 100 + (u->digits[4] - '0') * 10 + (u->digits[5] - '0'),
-             (u->digits[6] - '0') * 100 + (u->digits[7] - '0') * 10 + (u->digits[8] - '0'),
-             (u->digits[9] - '0') * 100 + (u->digits[10] - '0') * 10 + (u->digits[11] - '0'));
+    return isalnum(c) || c == '.' || c == ':' || c == '-' || c == '[' || c == ']';
 }
 
-static int addr_ok(const struct npui *u)
+int npui_type(struct npui *u, const char *utf8)
 {
-    for (int i = 0; i < 12; i += 3) {
-        int v = (u->digits[i] - '0') * 100 + (u->digits[i + 1] - '0') * 10 + (u->digits[i + 2] - '0');
-        if (v > 255)
-            return 0;
+    size_t len = strlen(u->text);
+    int kept = 0;
+
+    for (const unsigned char *p = (const unsigned char *)utf8; p && *p; p++) {
+        if (*p >= 0x80 || !addr_char(*p) || len + 1 >= sizeof u->text)
+            continue;
+        u->text[len++] = (char)*p;
+        kept++;
     }
-    return 1;
+    u->text[len] = '\0';
+    return kept;
 }
 
-int npui_addr_set(struct npui *u, const char *ipv4)
+void npui_erase(struct npui *u)
 {
-    unsigned a[4];
-    char tail;
+    size_t len = strlen(u->text);
 
-    if (!ipv4 || sscanf(ipv4, "%u.%u.%u.%u%c", &a[0], &a[1], &a[2], &a[3], &tail) != 4)
+    if (len)
+        u->text[len - 1] = '\0';
+}
+
+int npui_paste(struct npui *u, const char *text)
+{
+    const char *s = text, *e;
+    char line[NPUI_ADDR_LEN];
+    size_t n;
+
+    if (!text)
         return 0;
-    for (int i = 0; i < 4; i++) {
-        if (a[i] > 255)
-            return 0;
-    }
-    for (int i = 0; i < 4; i++) {
-        u->digits[3 * i] = (char)('0' + a[i] / 100);
-        u->digits[3 * i + 1] = (char)('0' + a[i] / 10 % 10);
-        u->digits[3 * i + 2] = (char)('0' + a[i] % 10);
-    }
-    return 1;
+    while (*s && isspace((unsigned char)*s))
+        s++;
+    for (e = s; *e && *e != '\r' && *e != '\n'; e++)
+        ;
+    while (e > s && isspace((unsigned char)e[-1]))
+        e--;
+    n = (size_t)(e - s);
+    if (n >= sizeof line)
+        n = sizeof line - 1;
+    memcpy(line, s, n);
+    line[n] = '\0';
+    for (size_t i = 0; i < n; i++)
+        if (!addr_char((unsigned char)line[i]))
+            return 0;           /* not an address: what was typed stays */
+    if (!n)
+        return 0;
+    snprintf(u->text, sizeof u->text, "%s", line);
+    return (int)n;
 }
 
 static int join(struct npui *u, const char *addr)
@@ -202,39 +219,44 @@ int npui_key(struct npui *u, int key, const struct npui_view *v)
                 snprintf(addr, sizeof addr, "%s", u->last);
                 return join(u, addr);
             }
-            npui_addr_set(u, u->last);
+            /* The field starts from the last address, else the first
+             * saved host, ready to edit or to join as it is. */
+            snprintf(u->text, sizeof u->text, "%s",
+                     u->last[0] ? u->last : u->n_hosts ? u->host_addr[0] : "");
             u->screen = NPUI_ADDR;
-            u->addr_cur = 0;
+            u->pick = 0;
         }
         return NPUI_C_NONE;
 
-    case NPUI_ADDR:
+    case NPUI_ADDR: {
+        int n_pick = (int)sizeof NPUI_PICK - 1;
         switch (key) {
         case NPUI_UP:
-        case NPUI_DOWN: {
-            char *d = &u->digits[u->addr_cur];
-            *d = (char)('0' + ((*d - '0') + (key == NPUI_UP ? 1 : 9)) % 10);
+        case NPUI_DOWN:
+            u->pick = (u->pick + (key == NPUI_UP ? 1 : n_pick - 1)) % n_pick;
+            break;
+        case NPUI_RIGHT: {
+            char c[2] = { NPUI_PICK[u->pick], '\0' };
+            npui_type(u, c);
             break;
         }
         case NPUI_LEFT:
-            u->addr_cur = (u->addr_cur + 11) % 12;
-            break;
-        case NPUI_RIGHT:
-            u->addr_cur = (u->addr_cur + 1) % 12;
+            npui_erase(u);
             break;
         case NPUI_BACK:
             u->screen = NPUI_JOIN;
             u->cur = join_rows(u) - 1;
             break;
         case NPUI_OK:
-            if (addr_ok(u)) {
+            if (u->text[0]) {
                 char addr[NPUI_ADDR_LEN];
-                npui_addr(u, addr, sizeof addr);
+                snprintf(addr, sizeof addr, "%s", u->text);
                 return join(u, addr);
             }
             break;
         }
         return NPUI_C_NONE;
+    }
 
     case NPUI_JOINING:
         if (key == NPUI_BACK) {
@@ -371,27 +393,13 @@ void npui_text(const struct npui *u, const struct npui_view *v, char *out, size_
         put(&o, HINT_CHOOSE);
         return;
     }
-    case NPUI_ADDR: {
-        char shown[40];
-        int len = 0;
-        for (int i = 0; i < 12; i++) {
-            if (i && i % 3 == 0)
-                shown[len++] = '.';
-            if (i == u->addr_cur) {
-                shown[len++] = '[';
-                shown[len++] = u->digits[i];
-                shown[len++] = ']';
-            } else {
-                shown[len++] = u->digits[i];
-            }
-        }
-        shown[len] = '\0';
+    case NPUI_ADDR:
         put(&o, "Join: the host's address");
-        put(&o, "  %s%s", shown, addr_ok(u) ? "" : "  (a part is over 255)");
-        put(&o, "{ctl:up}{ctl:down} digit  {ctl:left}{ctl:right} move");
-        put(&o, "{ctl:ok} connect  {ctl:back} back");
+        put(&o, "  %.100s_", u->text);
+        put(&o, "Type it, or Ctrl+V; Enter joins, Esc goes back");
+        put(&o, "Pad: {ctl:up}{ctl:down} pick [%c], {ctl:right} add, {ctl:left} erase", NPUI_PICK[u->pick]);
+        put(&o, "{ctl:ok} join  {ctl:back} back");
         return;
-    }
     case NPUI_JOINING:
         put(&o, "Online VS: joining");
         if (v->connected) {
