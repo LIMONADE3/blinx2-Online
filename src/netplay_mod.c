@@ -87,6 +87,33 @@
                                            count each frame, unless 0xB8BBAC or 0xEC4B6C is
                                            set; only stage_render reads it */
 #define VA_RAND          0x002D4FF2u    /* the CRT rand (holdrand at ptd+0x14) */
+/* The VS match controller (sub_0020BE00, run by the stage update in VS): a
+ * phase machine with a frame counter per phase, a round counter and a clock
+ * (the game's time 0xAF0F08 minus the round's start 0xDE01B4). The scores
+ * are a u16 at +0x4C of each member's 0x98 bytes; the members of player p
+ * sit from 0xE9DA80 + p * 0x2A4. In an online match the host owns all of
+ * it. */
+#define VA_VS_PHASE      0x00EB3BF4u
+#define VA_VS_ROUND      0x00EAE7C0u    /* u8 */
+#define VA_VS_FLAG       0x00EAE7C3u    /* u8 */
+#define VA_VS_FRAMES     0x00E981F8u
+#define VA_VS_COUNT      0x00E9E510u
+#define VA_VS_HELD       0x00E98C34u
+#define VA_VS_MODE       0x00EA9480u
+#define VA_VS_MARK       0x00EBA278u
+#define VA_VS_FADE       0x00EAE80Cu    /* float */
+#define VA_VS_WINNER     0x00EAE7D8u
+#define VA_VS_STARTED    0x00EAE7E0u
+#define VA_VS_CLOCK      0x00AF0F08u    /* float: the game's time */
+#define VA_VS_START      0x00DE01B4u    /* float: the clock when the round began */
+#define VA_VS_SCORES     0x00E9DA80u
+#define VA_VS_PLAYER     0x2A4u
+#define VA_VS_MEMBER     0x98u
+#define VA_VS_SCORE_AT   0x4Cu
+#define VA_ITEMS         0x00B22E68u    /* items and projectiles: 256 slots x 0x6C */
+#define ITEM_SLOTS       256u
+#define ITEM_SIZE        0x6Cu
+#define MATCH_SYNC_AFTER 20             /* messages in another phase before it is forced */
 #define CAM_STATE        0x140u
 #define CAM_TARGET       0x78u          /* cam_state: the followed object */
 #define TEAM_MODE_VS     3u
@@ -94,7 +121,7 @@
 #define DEFAULT_FIELDS "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4"
 #define STALE_FRAMES   30               /* no new state for this long: let go */
 
-enum { SET_ENABLE, SET_PROMPT, SET_MATCH_INPUT, SET_REMOTE, SET_VIEW, SET_N };
+enum { SET_ENABLE, SET_PROMPT, SET_MATCH_INPUT, SET_REMOTE, SET_VIEW, SET_ROUND, SET_N };
 enum { MI_NONE, MI_RELAY };
 enum { RM_OVERWRITE, RM_SKIP };
 enum { VIEW_OWN, VIEW_SPLIT };
@@ -126,6 +153,10 @@ static const struct xbox_mod_setting k_set[SET_N] = {
       "own: in a match this machine draws only its own player's view, full screen;"
       " the other views are not drawn. split: the 4-way split, as on one console.",
       NULL, XBOX_SET_ENUM, ENHANCE_LIVE, 0, VIEW_OWN, 0, 0, 0, k_view },
+    [SET_ROUND] = { "host_round", NULL, NULL, NULL, "Host runs the round",
+      "on: the host's timer, round and scores are the match's: the other machines"
+      " follow them. off: every machine keeps its own.",
+      NULL, XBOX_SET_ENUM, ENHANCE_LIVE, 0, 1, 0, 0, 0, k_offon },
 };
 
 enum { CTL_MENU, CTL_UP, CTL_DOWN, CTL_LEFT, CTL_RIGHT, CTL_OK, CTL_BACK, CTL_NAV, CTL_N };
@@ -1180,6 +1211,122 @@ static void card(void)
     s_api->status(&s_mod, text);
 }
 
+/* ── the host's round ── */
+
+static uint32_t s_match_seen;           /* the last match message taken (client) */
+static int s_match_off;                 /* messages in a row with another phase or round */
+static int s_match_forced, s_match_applied;
+static uint32_t s_match_sent;
+
+static float f_of(uint32_t bits) { float f; memcpy(&f, &bits, 4); return f; }
+static uint32_t bits_of(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
+
+static uint32_t score_va(int i)
+{
+    return VA_VS_SCORES + (uint32_t)(i / 4) * VA_VS_PLAYER + (uint32_t)(i % 4) * VA_VS_MEMBER
+           + VA_VS_SCORE_AT;
+}
+
+/* The host: read the round's state and send it. */
+static void match_send(void)
+{
+    struct np_match m;
+    uint8_t blob[NP_MATCH_BYTES];
+
+    memset(&m, 0, sizeof m);
+    m.phase = rd32(VA_VS_PHASE);
+    m.round = at(VA_VS_ROUND)[0];
+    m.flag = at(VA_VS_FLAG)[0];
+    m.frames = rd32(VA_VS_FRAMES);
+    m.count = rd32(VA_VS_COUNT);
+    m.held = rd32(VA_VS_HELD);
+    m.mode = rd32(VA_VS_MODE);
+    m.mark = rd32(VA_VS_MARK);
+    m.fade = rd32(VA_VS_FADE);
+    m.winner = rd32(VA_VS_WINNER);
+    m.started = rd32(VA_VS_STARTED);
+    m.elapsed = bits_of(f_of(rd32(VA_VS_CLOCK)) - f_of(rd32(VA_VS_START)));
+    for (int i = 0; i < NP_MATCH_SCORES; i++)
+        memcpy(&m.score[i], at(score_va(i)), 2);
+    if (np_match_pack(&m, blob, sizeof blob)) {
+        np_send_match(blob, sizeof blob);
+        s_match_sent++;
+    }
+}
+
+/* A client: bring this machine's controller to the host's. The counters,
+ * the clock and the scores are the host's every message; the phase and round
+ * stay this machine's own until they have differed for MATCH_SYNC_AFTER
+ * messages, so its controller runs the changes itself (freezes the players,
+ * starts the next round) when its own counters reach them. */
+static void match_follow(void)
+{
+    uint8_t blob[NP_MAX_MSG];
+    struct np_match m;
+    uint32_t seq = 0;
+    size_t n = np_get_match(blob, sizeof blob, &seq);
+    int same;
+
+    if (!n || seq == s_match_seen)
+        return;
+    s_match_seen = seq;
+    if (!np_match_parse(blob, n, &m))
+        return;
+    same = rd32(VA_VS_PHASE) == m.phase && at(VA_VS_ROUND)[0] == m.round;
+    if (same) {
+        s_match_off = 0;
+    } else if (++s_match_off >= MATCH_SYNC_AFTER) {
+        s_api->log(&s_mod, "round: phase %u round %u here, the host is in phase %u round %u: following",
+                   rd32(VA_VS_PHASE), at(VA_VS_ROUND)[0], m.phase, m.round);
+        XBOX_MOD_MEM32(s_api, VA_VS_PHASE) = m.phase;
+        at(VA_VS_ROUND)[0] = m.round;
+        s_match_off = 0;
+        s_match_forced++;
+        same = 1;
+    }
+    if (same) {
+        XBOX_MOD_MEM32(s_api, VA_VS_FRAMES) = m.frames;
+        XBOX_MOD_MEM32(s_api, VA_VS_COUNT) = m.count;
+        XBOX_MOD_MEM32(s_api, VA_VS_HELD) = m.held;
+        XBOX_MOD_MEM32(s_api, VA_VS_MODE) = m.mode;
+        XBOX_MOD_MEM32(s_api, VA_VS_MARK) = m.mark;
+        XBOX_MOD_MEM32(s_api, VA_VS_FADE) = m.fade;
+        XBOX_MOD_MEM32(s_api, VA_VS_WINNER) = m.winner;
+        XBOX_MOD_MEM32(s_api, VA_VS_STARTED) = m.started;
+        at(VA_VS_FLAG)[0] = m.flag;
+        XBOX_MOD_MEM32(s_api, VA_VS_START) =
+            bits_of(f_of(rd32(VA_VS_CLOCK)) - f_of(m.elapsed));
+        s_match_applied++;
+    }
+    for (int i = 0; i < NP_MATCH_SCORES; i++)
+        memcpy(at(score_va(i)), &m.score[i], 2);
+}
+
+/* Diagnostic for the item sync that follows: every item or projectile that
+ * appears in the pool, with its slot bytes, for the first stretch of a
+ * match. "item: ..." lines. */
+static uint8_t s_item_used[ITEM_SLOTS];
+static int s_item_logged;
+
+static void item_watch(void)
+{
+    if (s_item_logged >= 150)
+        return;
+    for (uint32_t i = 0; i < ITEM_SLOTS; i++) {
+        const uint8_t *e = at(VA_ITEMS + i * ITEM_SIZE);
+
+        if (e[0] && !s_item_used[i] && s_item_logged < 150) {
+            char hex[ITEM_SIZE * 2 + 1];
+
+            for (uint32_t b = 0; b < ITEM_SIZE; b++)
+                snprintf(hex + b * 2, 3, "%02X", e[b]);
+            s_api->log(&s_mod, "item: frame %u slot %u type %u %s", s_frame, i, e[2], hex);
+            s_item_logged++;
+        }
+        s_item_used[i] = e[0];
+    }
+}
+
 static void on_frame(void *user)
 {
     char ev[96];
@@ -1295,6 +1442,23 @@ static void on_frame(void *user)
             trace_own(k);
             break;
         }
+        if (s_api->setting(&k_desc, SET_ROUND)) {
+            if (my == 0)
+                match_send();
+            else
+                match_follow();
+        }
+        item_watch();
+        if (s_frame % 300 == 0)
+            s_api->log(&s_mod, "round: phase %u round %u frames %u clock %.1f (%s: %u sent, %u applied, %u forced)",
+                       rd32(VA_VS_PHASE), at(VA_VS_ROUND)[0], rd32(VA_VS_FRAMES),
+                       f_of(rd32(VA_VS_CLOCK)) - f_of(rd32(VA_VS_START)),
+                       my == 0 ? "host" : "client", s_match_sent, s_match_applied, s_match_forced);
+    } else {
+        s_match_seen = 0;
+        s_match_off = 0;
+        s_item_logged = 0;
+        memset(s_item_used, 0, sizeof s_item_used);
     }
     hud_trace_frame();
     cam_debug();

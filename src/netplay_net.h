@@ -67,6 +67,11 @@ void np_send_state(uint32_t seq, const uint8_t *blob, size_t n);
 /* The last state port's player sent: its size (0 when none) and *seq. */
 size_t np_get_state(int port, uint8_t *out, size_t cap, uint32_t *seq);
 
+/* The host: its match state (an np_match blob), once a frame. A client
+ * reads the latest with np_get_match: its size (0 when none) and *seq. */
+void np_send_match(const uint8_t *blob, size_t n);
+size_t np_get_match(uint8_t *out, size_t cap, uint32_t *seq);
+
 /* A line for the player ("Sam joined as player 2"); 0 when none waits. */
 int np_next_event(char *out, size_t cap);
 

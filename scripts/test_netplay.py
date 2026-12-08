@@ -185,6 +185,26 @@ int main(void)
         CHECK(np_record_index(base, c3, 2) == 3);
     }
 
+    {
+        struct np_match a, b2;
+        uint8_t mb[NP_MATCH_BYTES];
+
+        memset(&a, 0, sizeof a);
+        memset(&b2, 0, sizeof b2);
+        a.phase = 9; a.round = 3; a.flag = 1; a.frames = 1234; a.count = 55; a.held = 6;
+        a.mode = 2; a.mark = 4; a.fade = 0x3F800000u; a.winner = 2; a.started = 1;
+        a.elapsed = 0x42C80000u;
+        for (int i = 0; i < NP_MATCH_SCORES; i++)
+            a.score[i] = (uint16_t)(i * 257);
+        CHECK(np_match_pack(&a, mb, NP_MATCH_BYTES - 1) == 0);
+        CHECK(np_match_pack(&a, mb, sizeof mb) == NP_MATCH_BYTES);
+        CHECK(np_match_parse(mb, NP_MATCH_BYTES - 1, &b2) == 0);
+        CHECK(np_match_parse(mb, sizeof mb, &b2) == 1);
+        CHECK(memcmp(&a, &b2, sizeof a) == 0);
+        mb[44] ^= 1;            /* a count this build does not know */
+        CHECK(np_match_parse(mb, sizeof mb, &b2) == 0);
+    }
+
     printf(fails ? "FAILED %d\n" : "ALL OK\n", fails);
     return fails != 0;
 }
@@ -257,7 +277,29 @@ int main(int argc, char **argv)
         }
         n = np_state_pack(rec, f, nf, blob, sizeof blob);
         np_send_state((uint32_t)t, blob, n);
+        if (my == 0) {
+            struct np_match m;
+            uint8_t mb[NP_MATCH_BYTES];
+
+            memset(&m, 0, sizeof m);
+            m.phase = 77; m.round = 2; m.frames = (uint32_t)t; m.score[3] = 9;
+            if (np_match_pack(&m, mb, sizeof mb))
+                np_send_match(mb, sizeof mb);
+        }
         nap(10);
+    }
+    {
+        uint8_t mb[NP_MAX_MSG];
+        struct np_match m;
+        uint32_t mseq = 0;
+        size_t mn = np_get_match(mb, sizeof mb, &mseq);
+
+        int ok;
+
+        memset(&m, 0, sizeof m);
+        ok = mn ? np_match_parse(mb, mn, &m) : 0;
+        printf("MATCH n=%d parsed=%d phase=%u round=%u score3=%u seq_ok=%d\n", (int)mn, ok,
+               m.phase, m.round, m.score[3], mseq > 50);
     }
     for (int p = 0; p < 4; p++) {
         uint8_t raw[18], st[NP_MAX_MSG], got[NP_RECORD];
@@ -356,6 +398,11 @@ def test_session_four_players_relay_and_refusal():
                 assert seq_ok == "1", (my, p, o)
             assert name == ("Hosty" if p == 0 else name), o
         assert "MASKVIEW f" in o, o
+
+    # the host's match state reaches every client, and the host reads none back
+    assert "MATCH n=0 parsed=0" in host_out, host_out
+    for o in c_outs:
+        assert "MATCH n=80 parsed=1 phase=77 round=2 score3=9 seq_ok=1" in o, o
 
     # the late fifth machine: refused, the lobby is full
     assert "refused: the lobby is full" in extra_out, extra_out

@@ -1,10 +1,12 @@
 # Online VS (netplay)
 
-Online lobbies for the VS mode, over TCP. **Milestone 1: movement only.**
-Each player's machine runs the game and owns its own character: it sends
-where that character is, and every other machine draws it there. Shots,
-hits, health, items, crystals, time controls and scores are not shared
-yet, so each machine still decides those alone and they will disagree.
+Online lobbies for the VS mode, over TCP. **Milestone 2: movement, and the
+host's round.** Each player's machine runs the game and owns its own
+character: it sends where that character is, and every other machine draws
+it there. The host owns the round: its timer, round and scores are the
+match's. Shots, hits, health, items, crystals and time controls are not
+shared yet, so each machine still decides those alone and they will
+disagree.
 
 ## Play
 
@@ -106,6 +108,7 @@ In your settings file, under `[mods]` (quote the keys):
 "netplay.match_input" = "relay"       # or "none"
 "netplay.remote" = "overwrite"        # or "skip"
 "netplay.view" = "own"                # or "split"
+"netplay.host_round" = "on"           # or "off"
 "netplay.owners" = ""                 # e.g. "0,1,2,3"
 "netplay.trace" = ""                  # e.g. "netplay-trace.tsv"
 "netplay.hud_trace" = ""              # e.g. 'E:\b2\hud-trace.txt': one match frame's HUD draws
@@ -132,6 +135,21 @@ In your settings file, under `[mods]` (quote the keys):
 - **view**: `own` draws only this machine's player in a match, full
   screen (the default); `split` keeps the console's split screen. Live:
   it can change mid-match from the in-game menu's Mods page.
+- **host_round**: `on` (the default) makes the host's round the match's.
+  The VS controller (`sub_0020BE00`, run by the stage update) is a phase
+  machine: a phase (`0xEB3BF4`), a round (`0xEAE7C0`), a frame counter per
+  phase (`0xE981F8`, `0xE9E510` and friends) and a clock (the game's time
+  `0xAF0F08` minus the round's start `0xDE01B4`). Once a frame the host
+  sends them, with every member's score (a u16 at `+0x4C` of the 0x98
+  bytes from `0xE9DA80 + player * 0x2A4`). A client writes the counters,
+  the clock (it moves `0xDE01B4` so the elapsed time matches) and the
+  scores over its own each frame, and leaves its own phase and round
+  alone, so its controller runs the changes itself (freezes the players,
+  starts the next round) when the counters reach them. When its phase or
+  round has differed from the host's for 20 messages in a row it takes the
+  host's (`round: ... following` in the log). A score the client's own game
+  adds for a moment is written back by the next message. `off` keeps every
+  machine's own. The log shows a `round:` line every five seconds.
 - **owners**: the port of player records 0-3, when the game's own pad
   mapping is not the one VS uses.
 - **trace**: a file that gets, every frame of a match, each word of your
@@ -178,8 +196,10 @@ In your settings file, under `[mods]` (quote the keys):
    machine.
 3. Hits decided by one machine (the shooter's or the victim's), health
    sent by its owner.
-4. The host owns items, crystals, held time controls, the timer and
-   scores; clients send "I picked up item #12" and the host answers.
+4. The host owns items and crystals (the timer, round and scores are
+   done); clients send "I picked up item #12" and the host answers. The
+   match log's `item:` lines (a new slot of the pool at `0xB22E68`, 256
+   x 0x6C, with its bytes) are what that layout is read from.
 5. Time controls (PAUSE, SLOW, REW, REC) as host events applied on every
    machine.
 6. UDP for match traffic, so one lost packet does not stall the rest.

@@ -111,6 +111,10 @@ static uint8_t s_state[NP_PORTS][NP_MAX_MSG];
 static size_t s_state_n[NP_PORTS];
 static uint32_t s_state_seq[NP_PORTS];
 
+static uint8_t s_match[NP_MAX_MSG];
+static size_t s_match_n;
+static uint32_t s_match_seq;
+
 static uint8_t s_sent_pad[NP_PAD_BYTES];
 static int s_pad_quiet;
 
@@ -313,6 +317,31 @@ void np_send_state(uint32_t seq, const uint8_t *blob, size_t n)
     unlock();
 }
 
+void np_send_match(const uint8_t *blob, size_t n)
+{
+    if (n > sizeof s_match)
+        return;
+    lock();
+    if (s_running && s_my_port == 0)
+        queue_all(NP_MATCH, blob, n, NULL);
+    unlock();
+}
+
+size_t np_get_match(uint8_t *out, size_t cap, uint32_t *seq)
+{
+    size_t n = 0;
+
+    lock();
+    if (s_running && s_my_port > 0 && s_match_n && s_match_n <= cap) {
+        n = s_match_n;
+        memcpy(out, s_match, n);
+        if (seq)
+            *seq = s_match_seq;
+    }
+    unlock();
+    return n;
+}
+
 size_t np_get_state(int port, uint8_t *out, size_t cap, uint32_t *seq)
 {
     size_t n = 0;
@@ -498,6 +527,10 @@ static void client_message(struct link *l, uint8_t type, const uint8_t *p, size_
         memcpy(s_state[p[0]], p + 5, n - 5);
         s_state_n[p[0]] = n - 5;
         s_state_seq[p[0]] = np_get32(p + 1);
+    } else if (type == NP_MATCH && n >= 1 && n <= sizeof s_match) {
+        memcpy(s_match, p, n);
+        s_match_n = n;
+        s_match_seq++;
     } else if (type == NP_GO) {
         s_go = 1;
         s_seed = n >= 4 ? np_get32(p) : 0;
@@ -951,6 +984,8 @@ int np_start(const struct np_config *cfg)
     memset(s_names, 0, sizeof s_names);
     memset(s_pad, 0, sizeof s_pad);
     memset(s_state_n, 0, sizeof s_state_n);
+    s_match_n = 0;
+    s_match_seq = 0;
     memset(&s_stats, 0, sizeof s_stats);
     for (int i = 0; i < MAX_LINKS; i++) {
         memset(&s_links[i], 0, sizeof s_links[i]);

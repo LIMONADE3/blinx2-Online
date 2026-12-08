@@ -25,7 +25,7 @@
 #include <stdint.h>
 
 #define NP_MAGIC        0x4E325842u     /* "BX2N" */
-#define NP_VERSION      3u
+#define NP_VERSION      4u
 #define NP_PORTS        4
 #define NP_PAD_BYTES    18              /* the title's XINPUT_GAMEPAD packing */
 #define NP_NAME         16
@@ -48,7 +48,8 @@ enum np_type {
     NP_STATE   = 5,     /* any: port u8, seq u32, blob (np_state_pack) */
     NP_REFUSE  = 6,     /* H->C: reason u8 (NP_REFUSE_*), then the host closes */
     NP_BYE     = 7,     /* any: nothing */
-    NP_GO      = 8      /* H->C: the host started; seed u32 (the menus' shared rand) */
+    NP_GO      = 8,     /* H->C: the host started; seed u32 (the menus' shared rand) */
+    NP_MATCH   = 9      /* H->C: seq u32, then an np_match blob: the host's match state */
 };
 
 enum { NP_REFUSE_FULL = 1, NP_REFUSE_VERSION = 2, NP_REFUSE_MAGIC = 3, NP_REFUSE_STARTED = 4 };
@@ -105,6 +106,31 @@ static inline uint32_t np_get32(const uint8_t *p)
 {
     return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
 }
+
+/* ── the host's match state ──
+ *
+ * In a match the host owns the round: the phase the VS controller is in, its
+ * counters, the clock and the scores. Once a frame it packs them into a
+ * fixed blob (NP_MATCH_BYTES); the clients read it and bring their own
+ * controller to it (netplay_mod.c). Little-endian, 4-byte floats as bits. */
+#define NP_MATCH_SCORES 16              /* 4 players x 4 members, a u16 each */
+#define NP_MATCH_BYTES  80u
+
+struct np_match {
+    uint32_t phase;                     /* the controller's phase (0xEB3BF4) */
+    uint8_t round, flag;                /* round counter (0xEAE7C0), round-over flag (0xEAE7C3) */
+    uint32_t frames;                    /* 0xE981F8: frames in this phase */
+    uint32_t count, held, mode, mark;   /* 0xE9E510, 0xE98C34, 0xEA9480, 0xEBA278 */
+    uint32_t fade;                      /* 0xEAE80C, a float's bits */
+    uint32_t winner, started;           /* 0xEAE7D8, 0xEAE7E0 */
+    uint32_t elapsed;                   /* the round clock so far, a float's bits */
+    uint16_t score[NP_MATCH_SCORES];
+};
+
+/* Pack into out (NP_MATCH_BYTES); 0 when cap is smaller. */
+size_t np_match_pack(const struct np_match *m, uint8_t *out, size_t cap);
+/* Read a blob: 1 when it is a whole one, else 0 and *m untouched. */
+int np_match_parse(const uint8_t *blob, size_t n, struct np_match *m);
 
 /* ── which machine owns which character ── */
 

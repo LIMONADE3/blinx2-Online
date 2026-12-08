@@ -212,3 +212,48 @@ bad:
         out[i] = -1;
     return -1;
 }
+
+/* The host's match state: a fixed layout, see netplay_proto.h. */
+size_t np_match_pack(const struct np_match *m, uint8_t *out, size_t cap)
+{
+    if (cap < NP_MATCH_BYTES)
+        return 0;
+    memset(out, 0, NP_MATCH_BYTES);
+    np_put32(out + 0, m->phase);
+    out[4] = m->round;
+    out[5] = m->flag;
+    np_put32(out + 8, m->frames);
+    np_put32(out + 12, m->count);
+    np_put32(out + 16, m->held);
+    np_put32(out + 20, m->mode);
+    np_put32(out + 24, m->mark);
+    np_put32(out + 28, m->fade);
+    np_put32(out + 32, m->winner);
+    np_put32(out + 36, m->started);
+    np_put32(out + 40, m->elapsed);
+    np_put32(out + 44, NP_MATCH_SCORES);
+    for (int i = 0; i < NP_MATCH_SCORES; i++)
+        np_put16(out + 48 + 2 * i, m->score[i]);
+    return NP_MATCH_BYTES;
+}
+
+int np_match_parse(const uint8_t *blob, size_t n, struct np_match *m)
+{
+    if (n < NP_MATCH_BYTES || np_get32(blob + 44) != NP_MATCH_SCORES)
+        return 0;
+    m->phase = np_get32(blob + 0);
+    m->round = blob[4];
+    m->flag = blob[5];
+    m->frames = np_get32(blob + 8);
+    m->count = np_get32(blob + 12);
+    m->held = np_get32(blob + 16);
+    m->mode = np_get32(blob + 20);
+    m->mark = np_get32(blob + 24);
+    m->fade = np_get32(blob + 28);
+    m->winner = np_get32(blob + 32);
+    m->started = np_get32(blob + 36);
+    m->elapsed = np_get32(blob + 40);
+    for (int i = 0; i < NP_MATCH_SCORES; i++)
+        m->score[i] = np_get16(blob + 48 + 2 * i);
+    return 1;
+}
