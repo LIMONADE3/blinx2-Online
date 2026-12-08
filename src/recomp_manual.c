@@ -946,7 +946,9 @@ void sub_0004D740(void)
  * -yaw. The radar follows the free camera, as the user asked (2026-10-18). */
 void sub_001A6E00(void)
 {
+    netplay_view_remap_begin();     /* Online VS: the radar of this machine's player */
     cam_build(0x001A6E00u, sub_001A6E00_gen, NULL, MEM32(0x4B271Cu), 1, 0);
+    netplay_view_remap_end();
 }
 
 /* sub_0015BC40 is the effect draw pass (sub_00068E70, 0x69BDE, after the

@@ -185,10 +185,15 @@ extra_sections = ["D3D", "D3DX", "XGRPH", "DSOUND", "PSFD_I", "PSFD_B", "PSFD_P"
 # The netplay mod (docs/netplay.md): sub_002D4FF2, the CRT rand, gets a pre
 # that skips it while an online session is in the menus, returning the
 # session's shared sequence (so a Shuffle draws the same on every machine).
-# rand returns its int in eax.
+# rand returns its int in eax. And stage_render (sub_00067E60) with the 37
+# functions under it that read the view index 0xAE73B8 (the camera update
+# behind cam_follow_b's pointer call among them) get a pre and a post: in
+# the own-view mode they read the index as this machine's player, so the
+# one view drawn is its player's (camera, HUD, markers). None skips; the
+# no_st0 rows only settle the x87 question a skip would ask.
 [mods]
-hook_functions = ["0x00042190", "0x000177F0", "0x000178C0", "0x00018030", "0x00018250", "0x00017330", "0x00047A00", "0x00048600", "0x0004E700", "0x0008BFD0", "0x00163160", "0x001636C0", "0x00165630", "0x001A0260", "0x00176150", "0x002D675C", "0x002D4FF2"]
-no_st0 = ["0x0004E700", "0x0008BFD0", "0x001A0260", "0x00176150", "0x002D4FF2"]
+hook_functions = ["0x00042190", "0x000177F0", "0x000178C0", "0x00018030", "0x00018250", "0x00017330", "0x00047A00", "0x00048600", "0x0004E700", "0x0008BFD0", "0x00163160", "0x001636C0", "0x00165630", "0x001A0260", "0x00176150", "0x002D675C", "0x002D4FF2", "0x00067E60", "0x00068E70", "0x0006A2C0", "0x0006B1F0", "0x00072010", "0x00040440", "0x00040F30", "0x00055AE0", "0x00069D90", "0x0006AB30", "0x00074B70", "0x00075120", "0x00092370", "0x000F50C0", "0x0012BC80", "0x00139B70", "0x001A6640", "0x001A6910", "0x001A6B60", "0x00210FC0", "0x00213BC0", "0x0028F250", "0x00086A30", "0x001A63B0", "0x0002E7C0", "0x00046BC0", "0x00046CE0", "0x0018CBD0", "0x00219940", "0x00286D60", "0x00292C30", "0x00294420", "0x0002E6F0", "0x0002E780", "0x00292510", "0x00029B40", "0x0002E480"]
+no_st0 = ["0x0004E700", "0x0008BFD0", "0x001A0260", "0x00176150", "0x002D4FF2", "0x00067E60", "0x00068E70", "0x0006A2C0", "0x0006B1F0", "0x00072010", "0x00040440", "0x00040F30", "0x00055AE0", "0x00069D90", "0x0006AB30", "0x00074B70", "0x00075120", "0x00092370", "0x000F50C0", "0x0012BC80", "0x00139B70", "0x001A6640", "0x001A6910", "0x001A6B60", "0x00210FC0", "0x00213BC0", "0x0028F250", "0x00086A30", "0x001A63B0", "0x0002E7C0", "0x00046BC0", "0x00046CE0", "0x0018CBD0", "0x00219940", "0x00286D60", "0x00292C30", "0x00294420", "0x0002E6F0", "0x0002E780", "0x00292510", "0x00029B40", "0x0002E480"]
 st0 = ["0x002D675C"]
 
 [build]

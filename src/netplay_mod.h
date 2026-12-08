@@ -16,4 +16,10 @@ const void *netplay_mod(void);
  * (netplay_mod.c), so the stage builds its views from the stock state. */
 void netplay_stage_setup(void);
 
+/* Around a hand-written reader of the view index under the stage render
+ * (recomp_manual.c's radar wrapper, sub_001A6E00, which cannot take a hook
+ * slot): in the own-view mode the index reads as this machine's player. */
+void netplay_view_remap_begin(void);
+void netplay_view_remap_end(void);
+
 #endif

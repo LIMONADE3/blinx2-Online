@@ -199,6 +199,7 @@ static uint32_t s_view_count0, s_view_n0, s_view_wanted0;
 static uint8_t s_view_entry0[CAM_STATE];
 static int s_view_rewritten;
 static int s_view_tried;                /* this match: one collapse attempt */
+static int s_remap_to;                  /* the own view's player (see k_view_readers), or 0 */
 
 static inline uint32_t rd32(uint32_t va) { return XBOX_MOD_MEM32(s_api, va); }
 static inline uint8_t *at(uint32_t va) { return (uint8_t *)(s_api->mem + va); }
@@ -401,6 +402,7 @@ static void view_restore(const char *why)
     if (!s_view_on)
         return;
     s_view_on = 0;
+    s_remap_to = 0;
     if (rd32(VA_CAM_VIEWS) != s_view_array || !s_view_array) {
         s_api->log(&s_mod, "own view: the camera set moved (%s); left as the game made it", why);
         return;
@@ -464,6 +466,7 @@ static void view_collapse(int k)
     XBOX_MOD_MEM32(s_api, VA_VIEWS_WANTED) = 1;
     s_view_on = 1;
     s_view_rewritten = 0;
+    s_remap_to = k;                     /* view k is player k's (the setup's camera loop) */
     s_api->log(&s_mod, "own view on: view %d of %u (view count was %u) for record %d", m, count, n, k);
 }
 
@@ -486,6 +489,101 @@ static void view_hold(void)
         XBOX_MOD_MEM32(s_api, VA_VIEW_COUNT) = 1;
         XBOX_MOD_MEM32(s_api, VA_VIEWS_WANTED) = 1;
     }
+}
+
+/* ── the own view: whose view is drawn ────────────────────────────────────
+ *
+ * With the camera set collapsed to one view, the render draws view 0, and
+ * the game reads the view index 0xAE73B8 as "which player" all through it:
+ * the camera update behind cam_follow_b's pointer call follows player
+ * [0xAE73B8], the HUD shows that player's status, gold and time controls,
+ * and so on. So view 0 was always player 1's (on player 2's machine the
+ * camera followed player 1). While stage_render runs in the own-view mode,
+ * each function under it that reads the index (VA_VIEW_READERS, found by
+ * walking the generated code's calls from 0x67E60; not cam_follow_b, which
+ * writes the index itself before each camera's update, and restores it)
+ * runs with it set to
+ * this machine's player, and 0 again when it returns. A camera looked up
+ * by that index (sub_0002E060) lands on entry 0, past the count of one,
+ * which holds this player's camera; after the render, entry 0 is copied to
+ * the player's own slot too, for code that reads the array directly. */
+
+#define VA_VIEW_INDEX  0x00AE73B8u
+#define VA_STAGE_RENDER 0x00067E60u
+
+static const uint32_t k_view_readers[] = {
+    0x00068E70u, 0x0006A2C0u, 0x0006B1F0u, 0x00072010u, 0x00040440u,
+    0x00040F30u, 0x00055AE0u, 0x00069D90u, 0x0006AB30u, 0x00074B70u, 0x00075120u,
+    0x00092370u, 0x000F50C0u, 0x0012BC80u, 0x00139B70u, 0x001A6640u, 0x001A6910u,
+    0x001A6B60u, 0x00210FC0u, 0x00213BC0u, 0x0028F250u, 0x00086A30u, 0x001A63B0u,
+    0x0002E7C0u, 0x00046BC0u, 0x00046CE0u, 0x0018CBD0u, 0x00219940u, 0x00286D60u,
+    0x00292C30u, 0x00294420u, 0x0002E6F0u, 0x0002E780u, 0x00292510u, 0x00029B40u,
+    0x0002E480u
+};
+
+static int s_in_render, s_remap_depth;
+
+static void remap_enter(void)
+{
+    if (s_remap_depth) {
+        s_remap_depth++;
+        return;
+    }
+    if (!s_in_render || !s_view_on || s_remap_to <= 0 || rd32(VA_VIEW_INDEX) != 0)
+        return;
+    XBOX_MOD_MEM32(s_api, VA_VIEW_INDEX) = (uint32_t)s_remap_to;
+    s_remap_depth = 1;
+}
+
+static void remap_leave(void)
+{
+    if (!s_remap_depth)
+        return;
+    if (--s_remap_depth == 0)
+        XBOX_MOD_MEM32(s_api, VA_VIEW_INDEX) = 0;
+}
+
+static void reader_pre(struct xbox_mod_call *c, void *user)
+{
+    (void)c, (void)user;
+    remap_enter();
+}
+
+static void reader_post(struct xbox_mod_call *c, void *user)
+{
+    (void)c, (void)user;
+    remap_leave();
+}
+
+static void render_pre(struct xbox_mod_call *c, void *user)
+{
+    (void)c, (void)user;
+    s_in_render = 1;
+    s_remap_depth = 0;
+}
+
+static void render_post(struct xbox_mod_call *c, void *user)
+{
+    (void)c, (void)user;
+    s_in_render = 0;
+    if (s_remap_depth) {                /* a reader that never returned (longjmp) */
+        s_remap_depth = 0;
+        XBOX_MOD_MEM32(s_api, VA_VIEW_INDEX) = 0;
+    }
+    if (s_view_on && s_remap_to > 0 && rd32(VA_CAM_VIEWS) == s_view_array && s_view_array)
+        memcpy(at(s_view_array + (uint32_t)s_remap_to * CAM_STATE), at(s_view_array), CAM_STATE);
+}
+
+void netplay_view_remap_begin(void)
+{
+    if (s_api && s_ready)
+        remap_enter();
+}
+
+void netplay_view_remap_end(void)
+{
+    if (s_api && s_ready)
+        remap_leave();
 }
 
 void netplay_stage_setup(void)
@@ -1075,6 +1173,17 @@ static int init(const struct xbox_mod_api *api)
         api->log(&s_mod, "no hook on ent_player_update (0x%08X): no online play", VA_PLAYER_UPDATE);
         return 1;
     }
+    {
+        int missing = 0;
+        if (!api->hook(VA_STAGE_RENDER, render_pre, render_post, 0, NULL))
+            missing++;
+        for (size_t i = 0; i < sizeof k_view_readers / sizeof k_view_readers[0]; i++)
+            if (!api->hook(k_view_readers[i], reader_pre, reader_post, 0, NULL))
+                missing++;
+        if (missing)
+            api->log(&s_mod, "%d view hooks missing: the own view may show player 1's camera and HUD",
+                     missing);
+    }
     if (!api->hook(VA_RAND, rand_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
         api->log(&s_mod, "no hook on rand (0x%08X): the menus' random picks are each machine's own",
                  VA_RAND);
@@ -1124,6 +1233,14 @@ const void *netplay_mod(void)
 }
 
 void netplay_stage_setup(void)
+{
+}
+
+void netplay_view_remap_begin(void)
+{
+}
+
+void netplay_view_remap_end(void)
 {
 }
 
