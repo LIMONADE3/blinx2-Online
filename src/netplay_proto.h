@@ -105,17 +105,27 @@ static inline uint32_t np_get32(const uint8_t *p)
 
 /* ── which machine owns which character ── */
 
-/* The port that drives player record i, as the game's walk finds its pad
- * (speed_live_pad, 0x176421): pad_menu_index[(id / 4) % 4], id being the
- * record's signed byte at +0, truncating as the walk's cdq/sar do. -1 when
- * that gives no port. */
-static inline int np_player_port(int8_t id, const uint32_t index[4])
+/* The port of player record k in a VS session of n players: the game's
+ * pad_menu_index[k] (the pad each menu player pressed START on), when the
+ * first n entries are ports and no two are the same; else k itself (P1's
+ * record on port 0, P2's on port 1, as the host gives the ports). The
+ * first build read index[(id / 4) % 4] with id the record's byte at +0,
+ * as the speed mod's walk does; in VS the ids are 0, 1, ... and that sent
+ * every record to index[0]. */
+static inline int np_record_port(int k, int n, const uint32_t index[4])
 {
-    int i = id / 4 % 4;
-
-    if (i < 0 || index[i] >= NP_PORTS)
+    if (k < 0 || k >= NP_PORTS)
         return -1;
-    return (int)index[i];
+    if (n < 1 || n > NP_PORTS)
+        n = NP_PORTS;
+    for (int i = 0; i < n; i++) {
+        if (index[i] >= NP_PORTS)
+            return k;
+        for (int j = 0; j < i; j++)
+            if (index[j] == index[i])
+                return k;
+    }
+    return k < n ? (int)index[k] : k;
 }
 
 /* "0,1,2,3": the port of player records 0..3 by hand, for when the

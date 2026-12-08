@@ -154,17 +154,21 @@ int main(void)
     CHECK(np_owners_parse("0,1,2,3,0", owners) == -1);
     CHECK(np_owners_parse("1,,2", owners) == -1);
 
-    /* the walk's mapping: index[(id / 4) % 4], truncating */
+    /* record k's port: pad_menu_index when it is a set of ports, else k */
     {
-        const uint32_t ix[4] = { 2, 0, 3, 1 };
-        const uint32_t bad[4] = { 9, 0, 0, 0 };
-        CHECK(np_player_port(0, ix) == 2);
-        CHECK(np_player_port(4, ix) == 0);
-        CHECK(np_player_port(13, ix) == 1);
-        CHECK(np_player_port(16, ix) == 2);
-        CHECK(np_player_port(-1, ix) == 2);      /* -1 / 4 is 0 */
-        CHECK(np_player_port(-4, ix) == -1);
-        CHECK(np_player_port(0, bad) == -1);
+        const uint32_t two[4] = { 0, 1, 0, 0 };          /* 2 players: only 0, 1 count */
+        const uint32_t swapped[4] = { 1, 0, 0, 0 };
+        const uint32_t dup[4] = { 0, 0, 0, 0 };
+        const uint32_t bad[4] = { 0, 9, 0, 0 };
+        const uint32_t four[4] = { 2, 0, 3, 1 };
+        CHECK(np_record_port(0, 2, two) == 0 && np_record_port(1, 2, two) == 1);
+        CHECK(np_record_port(0, 2, swapped) == 1 && np_record_port(1, 2, swapped) == 0);
+        CHECK(np_record_port(0, 2, dup) == 0 && np_record_port(1, 2, dup) == 1);   /* the log's case */
+        CHECK(np_record_port(1, 2, bad) == 1);
+        CHECK(np_record_port(3, 4, four) == 1 && np_record_port(0, 4, four) == 2);
+        CHECK(np_record_port(3, 2, two) == 3);            /* past n: k */
+        CHECK(np_record_port(4, 2, two) == -1 && np_record_port(-1, 2, two) == -1);
+        CHECK(np_record_port(1, 0, four) == 0);           /* n unknown: all four count */
     }
 
     /* the record a call is about */

@@ -112,7 +112,7 @@ static const struct xbox_mod_setting k_set[SET_N] = {
       "none: in a match the other players' characters move only by the state their"
       " machines send. relay: their pads drive them too (animations), corrected by"
       " that state every frame.",
-      NULL, XBOX_SET_ENUM, ENHANCE_LIVE, 0, MI_NONE, 0, 0, 0, k_match_input },
+      NULL, XBOX_SET_ENUM, ENHANCE_LIVE, 0, MI_RELAY, 0, 0, 0, k_match_input },
     [SET_REMOTE] = { "remote", NULL, NULL, NULL, "Remote players",
       "overwrite: the game updates every player, then the received state is written"
       " over the others. skip: the game does not update the others at all.",
@@ -170,6 +170,8 @@ static char s_name[NP_NAME];
 static char s_note[96];
 static uint32_t s_note_at;
 static int s_vs_frames, s_vs_asked;
+static int s_stage_seen;                /* a stage setup ran since the last load gap */
+#define VA_STAGE         0x00B87168u    /* the stage being set up */
 static struct np_field s_fields[NP_MAX_FIELDS];
 static int s_n_fields;
 static int s_owners[NP_PORTS];
@@ -198,6 +200,8 @@ static inline uint8_t *at(uint32_t va) { return (uint8_t *)(s_api->mem + va); }
 
 /* The port of player record k: by hand (mods."netplay.owners"), else as
  * the game's walk finds its pad. */
+static int n_players(void);
+
 static int record_port(int k)
 {
     uint32_t index[4];
@@ -206,7 +210,7 @@ static int record_port(int k)
         return s_owners[k];
     for (int i = 0; i < 4; i++)
         index[i] = rd32(VA_PAD_INDEX + 4u * (uint32_t)i);
-    return np_player_port((int8_t)*at(VA_PLAYERS + (uint32_t)k * NP_RECORD), index);
+    return np_record_port(k, n_players(), index);
 }
 
 static int n_players(void)
@@ -303,7 +307,9 @@ static void log_players(void)
         len += snprintf(line + len, sizeof line - (size_t)len, "%s%d:id=%d,port=%d",
                         k ? " " : "", k, (int8_t)*at(VA_PLAYERS + (uint32_t)k * NP_RECORD),
                         record_port(k));
-    s_api->log(&s_mod, "players %s (me: port %d)", line, np_my_port());
+    s_api->log(&s_mod, "players %s (me: port %d; pad_menu_index %u %u %u %u)", line, np_my_port(),
+               rd32(VA_PAD_INDEX), rd32(VA_PAD_INDEX + 4u), rd32(VA_PAD_INDEX + 8u),
+               rd32(VA_PAD_INDEX + 12u));
 }
 
 static void trace_own(int k)
@@ -422,6 +428,11 @@ static void view_hold(void)
 
 void netplay_stage_setup(void)
 {
+    if (s_api && s_ready && np_role() != NP_OFF) {
+        s_stage_seen = 1;
+        s_api->log(&s_mod, "stage setup: stage %u, team mode %u, players %u, view count %u",
+                   rd32(VA_STAGE), rd32(VA_TEAM_MODE), rd32(VA_N_PLAYERS), rd32(VA_VIEW_COUNT));
+    }
     if (s_api && s_ready) {
         view_restore("stage setup");
         s_view_tried = 0;
@@ -875,7 +886,13 @@ static void on_frame(void *user)
     my = np_my_port();
     /* The mode's low byte: the symbol notes compare it as a value, its width
      * is not known; the log line above shows the whole word. */
-    match = my >= 0 && (team & 0xFFu) == TEAM_MODE_VS && s_frame - s_updates_frame <= 2;
+    /* A match: a stage was set up (sub_000606F0) and its players update.
+     * Team select runs the player update too, but no stage setup; a load
+     * (half a second without player updates) ends what the setup began. */
+    if (s_frame - s_updates_frame > 30)
+        s_stage_seen = 0;
+    match = my >= 0 && (team & 0xFFu) == TEAM_MODE_VS && s_stage_seen
+            && s_frame - s_updates_frame <= 2;
     if (match != s_in_match) {
         s_in_match = match;
         s_trace_have = 0;

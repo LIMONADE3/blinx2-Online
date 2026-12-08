@@ -103,7 +103,7 @@ In your settings file, under `[mods]` (quote the keys):
 "netplay.name" = "Sam"
 "netplay.session" = ""                # "host" or "join:<address>": no menu; RECOMP_NETPLAY wins
 "netplay.fields" = "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4"
-"netplay.match_input" = "none"        # or "relay"
+"netplay.match_input" = "relay"       # or "none"
 "netplay.remote" = "overwrite"        # or "skip"
 "netplay.view" = "own"                # or "split"
 "netplay.owners" = ""                 # e.g. "0,1,2,3"
@@ -119,10 +119,11 @@ In your settings file, under `[mods]` (quote the keys):
   speed (`+0x154`). Facing and animation are not in it yet: their offsets
   are not known. Every machine applies what it receives, so the sender's
   list is the one that counts.
-- **match_input**: `none` makes the other players' pads read released in
-  a match, so their characters move only by the state received. `relay`
-  also feeds their pads to their characters, which brings their run and
-  jump animations, corrected by the state every frame. Try both.
+- **match_input**: `relay` (the default) feeds the other players' pads
+  to their characters in a match too, which brings their run and jump
+  animations, corrected by the state every frame. `none` makes their
+  pads read released in a match, so their characters move only by the
+  state received. Menus (team select included) always get every pad.
 - **remote**: `overwrite` lets the game update the other players, then
   writes the received state over them. `skip` does not run the other
   players' update at all while state arrives (no local physics fighting
