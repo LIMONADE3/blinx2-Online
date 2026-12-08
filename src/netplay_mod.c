@@ -330,6 +330,7 @@ static void rng_frame(int my)
 #define VA_CAM_LOOKUP 0x0002E060u
 
 static int s_lookup_k = -1;             /* another player's update runs: its record */
+static uint32_t s_n_lookups, s_n_remaps, s_n_updates[NP_PORTS], s_n_renders;
 
 static void cam_lookup_pre(struct xbox_mod_call *c, void *user)
 {
@@ -348,6 +349,7 @@ static void cam_lookup_pre(struct xbox_mod_call *c, void *user)
     c->eax = base + (uint32_t)i * CAM_STATE;
     c->edx_ret = base;
     c->skip = 1;
+    s_n_lookups++;
 }
 
 static void update_pre(struct xbox_mod_call *c, void *user)
@@ -359,6 +361,8 @@ static void update_pre(struct xbox_mod_call *c, void *user)
     (void)user;
     s_updates_frame = s_frame;
     k = hooked_record(c);
+    if (k >= 0 && k < NP_PORTS)
+        s_n_updates[k]++;
     s_lookup_k = s_view_on && k >= 0 && k != s_remap_to ? k : -1;
     if (!s_in_match || s_api->setting(&k_desc, SET_REMOTE) != RM_SKIP)
         return;
@@ -567,6 +571,7 @@ static void remap_enter(void)
         return;
     XBOX_MOD_MEM32(s_api, VA_VIEW_INDEX) = (uint32_t)s_remap_to;
     s_remap_depth = 1;
+    s_n_remaps++;
 }
 
 static void remap_leave(void)
@@ -594,6 +599,7 @@ static void render_pre(struct xbox_mod_call *c, void *user)
     (void)c, (void)user;
     s_in_render = 1;
     s_remap_depth = 0;
+    s_n_renders++;
     /* The counts again, right before stage_render reads them: the frame's
      * update ran since on_frame held them. */
     if (s_view_on && rd32(VA_CAM_VIEWS) == s_view_array) {
@@ -1068,6 +1074,42 @@ static void hud_trace_frame(void)
     }
 }
 
+/* The own view's state, once a second for the first twenty of a match:
+ * what the drawn camera follows and where it looks from, where the players
+ * are, and how often the hooks acted. */
+static uint32_t s_camdbg_n, s_camdbg_next;
+
+static void cam_debug(void)
+{
+    uint32_t arr = rd32(VA_CAM_VIEWS);
+    float e[3], p0[3], p1[3];
+
+    if (!s_in_match) {
+        s_camdbg_n = 0;
+        s_camdbg_next = 0;
+        return;
+    }
+    if (s_camdbg_n >= 20)
+        return;
+    if (!s_camdbg_next)
+        s_camdbg_next = s_frame + 30;
+    if (s_frame < s_camdbg_next)
+        return;
+    s_camdbg_next = s_frame + 30;
+    s_camdbg_n++;
+    memcpy(e, at(arr + 0x2C), 12);
+    memcpy(p0, at(VA_PLAYERS + 0xEC), 12);
+    memcpy(p1, at(VA_PLAYERS + NP_RECORD + 0xEC), 12);
+    s_api->log(&s_mod, "cam: on %d remap_to %d count %u view %u wanted %u | e0 target %08X eye %.0f %.0f %.0f"
+               " | p1 %.0f %.0f %.0f p2 %.0f %.0f %.0f | renders %u remaps %u lookups %u updates %u/%u",
+               s_view_on, s_remap_to, rd32(VA_CAM_VIEWS + 8u), rd32(VA_VIEW_COUNT), rd32(VA_VIEWS_WANTED),
+               rd32(arr + CAM_TARGET), (double)e[0], (double)e[1], (double)e[2], (double)p0[0],
+               (double)p0[1], (double)p0[2], (double)p1[0], (double)p1[1], (double)p1[2], s_n_renders,
+               s_n_remaps, s_n_lookups, s_n_updates[0], s_n_updates[1]);
+    s_n_renders = s_n_remaps = s_n_lookups = 0;
+    memset(s_n_updates, 0, sizeof s_n_updates);
+}
+
 static void card(void)
 {
     char text[sizeof s_shown], nm[NP_NAME];
@@ -1221,6 +1263,7 @@ static void on_frame(void *user)
         }
     }
     hud_trace_frame();
+    cam_debug();
     card();
 }
 

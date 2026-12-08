@@ -263,6 +263,15 @@
    "x87_from": "override"
   },
   {
+   "entry": "0x0002E060",
+   "va": "0x0002E060",
+   "name": "sub_0002E060",
+   "signature": "",
+   "ret_pop": 0,
+   "x87": false,
+   "x87_from": "override"
+  },
+  {
    "entry": "0x00067E60",
    "va": "0x00067E60",
    "name": "sub_00067E60",
@@ -590,15 +599,6 @@
    "entry": "0x0002E480",
    "va": "0x0002E480",
    "name": "sub_0002E480",
-   "signature": "",
-   "ret_pop": 0,
-   "x87": false,
-   "x87_from": "override"
-  },
-  {
-   "entry": "0x0002E060",
-   "va": "0x0002E060",
-   "name": "sub_0002E060",
    "signature": "",
    "ret_pop": 0,
    "x87": false,
