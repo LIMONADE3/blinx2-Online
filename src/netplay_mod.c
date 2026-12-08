@@ -51,6 +51,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 #include "enhance_menu.h"
 #include "netplay_net.h"
 #include "netplay_pad.h"
@@ -82,6 +83,10 @@
 #define VA_PAD_INDEX     0x00AE7A10u    /* pad_menu_index: a pad slot per player */
 #define VA_CAM_VIEWS     0x004B2718u    /* +0 cam_state array, +4 current, +8 count */
 #define VA_VIEW_COUNT    0x00AF0EE0u    /* views drawn: 1, or the players in split screen */
+#define VA_VIEWS_WANTED  0x00AE7408u    /* what stage_render (0x67F0F) copies into the view
+                                           count each frame, unless 0xB8BBAC or 0xEC4B6C is
+                                           set; only stage_render reads it */
+#define VA_RAND          0x002D4FF2u    /* the CRT rand (holdrand at ptd+0x14) */
 #define CAM_STATE        0x140u
 #define CAM_TARGET       0x78u          /* cam_state: the followed object */
 #define TEAM_MODE_VS     3u
@@ -190,7 +195,7 @@ static uint32_t s_last_team_mode = 0xFFFFFFFFu, s_last_n = 0xFFFFFFFFu;
 /* The own view: what the collapse changed, to put back. */
 static int s_view_on;
 static uint32_t s_view_array;           /* cam_views +0 when collapsed */
-static uint32_t s_view_count0, s_view_n0;
+static uint32_t s_view_count0, s_view_n0, s_view_wanted0;
 static uint8_t s_view_entry0[CAM_STATE];
 static int s_view_rewritten;
 static int s_view_tried;                /* this match: one collapse attempt */
@@ -259,6 +264,57 @@ static int remote_port_of(int k)
     if (port < 0 || port == my || !(np_ports() >> port & 1))
         return -1;
     return port;
+}
+
+/* ── the menus' shared rand ──────────────────────────────────────────────
+ *
+ * Each machine runs its own menus, so a Shuffle (a guest team's random
+ * looks) drew from each machine's own rand. In a started session, out of a
+ * match, rand (VA_RAND) returns this sequence instead, restarted from the
+ * host's seed and the number of presses read so far whenever that number
+ * changes: a press is read at the same count on every machine, so what the
+ * game draws for it matches. In a match the game's own rand runs (the stage
+ * setup seeds it with 0 anyway). */
+static volatile int s_rng_on;
+static uint32_t s_rng, s_rng_presses, s_rng_seed;
+static int s_env_session;               /* RECOMP_NETPLAY: no host start, a fixed seed */
+
+static uint32_t rng_mix(uint32_t seed, uint32_t n)
+{
+    uint32_t x = seed ^ (n * 0x9E3779B9u);
+
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    x *= 0x846CA68Bu;
+    x ^= x >> 16;
+    return x;
+}
+
+static void rand_pre(struct xbox_mod_call *c, void *user)
+{
+    (void)user;
+    if (!s_rng_on)
+        return;
+    s_rng = s_rng * 214013u + 2531011u;     /* the CRT's own step */
+    c->eax = (s_rng >> 16) & 0x7FFFu;
+    c->skip = 1;
+}
+
+static void rng_frame(int my)
+{
+    int on = np_role() != NP_OFF && my >= 0 && (np_started() || s_env_session) && !s_in_match;
+    uint32_t seed = s_env_session ? 0x5EED0B2u : np_seed(), p = netplay_pad_presses();
+
+    if (on && (!s_rng_on || p != s_rng_presses || seed != s_rng_seed)) {
+        s_rng = rng_mix(seed, p);
+        s_rng_presses = p;
+        s_rng_seed = seed;
+    }
+    if (on != s_rng_on)
+        s_api->log(&s_mod, "menus' rand %s (seed %08X, presses %u)", on ? "shared" : "the game's own",
+                   seed, p);
+    s_rng_on = on;
 }
 
 static void update_pre(struct xbox_mod_call *c, void *user)
@@ -352,6 +408,7 @@ static void view_restore(const char *why)
     memcpy(at(s_view_array), s_view_entry0, CAM_STATE);
     XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = s_view_count0;
     XBOX_MOD_MEM32(s_api, VA_VIEW_COUNT) = s_view_n0;
+    XBOX_MOD_MEM32(s_api, VA_VIEWS_WANTED) = s_view_wanted0;
     s_api->log(&s_mod, "own view off (%s): %u views again", why, s_view_n0);
 }
 
@@ -397,10 +454,14 @@ static void view_collapse(int k)
     s_view_array = arr;
     s_view_count0 = count;
     s_view_n0 = n;
+    s_view_wanted0 = rd32(VA_VIEWS_WANTED);
     if (m != 0)
         memcpy(at(arr), at(arr + (uint32_t)m * CAM_STATE), CAM_STATE);
+    /* The view count alone is not enough: stage_render sets it again from
+     * VA_VIEWS_WANTED every frame (the first Windows run kept 2 views). */
     XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = 1;
     XBOX_MOD_MEM32(s_api, VA_VIEW_COUNT) = 1;
+    XBOX_MOD_MEM32(s_api, VA_VIEWS_WANTED) = 1;
     s_view_on = 1;
     s_view_rewritten = 0;
     s_api->log(&s_mod, "own view on: view %d of %u (view count was %u) for record %d", m, count, n, k);
@@ -417,12 +478,13 @@ static void view_hold(void)
         s_api->log(&s_mod, "own view: the game rebuilt its cameras; collapsing again");
         return;
     }
-    if (rd32(VA_CAM_VIEWS + 8u) != 1 || rd32(VA_VIEW_COUNT) != 1) {
+    if (rd32(VA_CAM_VIEWS + 8u) != 1 || rd32(VA_VIEW_COUNT) != 1 || rd32(VA_VIEWS_WANTED) != 1) {
         if (!s_view_rewritten++)
-            s_api->log(&s_mod, "own view: the game set the counts back (%u, %u); holding 1",
-                       rd32(VA_CAM_VIEWS + 8u), rd32(VA_VIEW_COUNT));
+            s_api->log(&s_mod, "own view: the game set the counts back (%u, %u, %u); holding 1",
+                       rd32(VA_CAM_VIEWS + 8u), rd32(VA_VIEW_COUNT), rd32(VA_VIEWS_WANTED));
         XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = 1;
         XBOX_MOD_MEM32(s_api, VA_VIEW_COUNT) = 1;
+        XBOX_MOD_MEM32(s_api, VA_VIEWS_WANTED) = 1;
     }
 }
 
@@ -708,6 +770,8 @@ static void session_end(const char *why)
     np_stop();
     netplay_pad_set_match(0, 0);
     s_in_match = 0;
+    s_rng_on = 0;
+    s_env_session = 0;
     set_active(0);
     s_api->log(&s_mod, "the session ended (%s)", why);
 }
@@ -729,7 +793,7 @@ static void run(int cmd)
         session_end("cancelled in the menu");
         break;
     case NPUI_C_GO:
-        np_go();
+        np_go((uint32_t)time(NULL) ^ (s_frame * 2654435761u) ^ 0xB11E2u);
         npui_started(&s_ui);
         menu_closed();
         break;
@@ -918,6 +982,7 @@ static void on_frame(void *user)
         s_view_tried = 0;
     }
     netplay_pad_set_match(s_in_match, s_api->setting(&k_desc, SET_MATCH_INPUT) == MI_RELAY);
+    rng_frame(my);
 
     if (s_in_match) {
         for (int k = 0; k < n_players(); k++) {
@@ -1010,6 +1075,9 @@ static int init(const struct xbox_mod_api *api)
         api->log(&s_mod, "no hook on ent_player_update (0x%08X): no online play", VA_PLAYER_UPDATE);
         return 1;
     }
+    if (!api->hook(VA_RAND, rand_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
+        api->log(&s_mod, "no hook on rand (0x%08X): the menus' random picks are each machine's own",
+                 VA_RAND);
     api->on_enable(on_enable, NULL);
     s_act_menu = api->control_action(&k_desc, CTL_MENU);
     if (trace[0]) {
@@ -1033,6 +1101,7 @@ static int init(const struct xbox_mod_api *api)
             return 0;
         }
         set_active(1);
+        s_env_session = 1;
         api->log(&s_mod, "%s from the settings, %d fields (%u bytes) a frame",
                  cfg.role == NP_HOST ? "hosting" : "joining", s_n_fields,
                  (unsigned)np_fields_bytes(s_fields, s_n_fields));

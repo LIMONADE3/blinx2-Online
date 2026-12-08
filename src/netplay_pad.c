@@ -7,6 +7,30 @@
 #include "netplay_net.h"
 
 static uint8_t s_local[NP_PAD_BYTES];
+static uint8_t s_seen[NP_PORTS][NP_PAD_BYTES];  /* what each port last gave the title */
+static volatile uint32_t s_presses;
+
+/* The presses in a port's new state against its last one. */
+static void count_presses(uint32_t port, const uint8_t raw[NP_PAD_BYTES])
+{
+    const uint8_t *was = s_seen[port];
+    unsigned now_b = raw[0] | raw[1] << 8, was_b = was[0] | was[1] << 8;
+    unsigned down = now_b & ~was_b;
+
+    while (down) {
+        s_presses++;
+        down &= down - 1;
+    }
+    for (int i = 2; i < 10; i++)
+        if (raw[i] > 32 && was[i] <= 32)
+            s_presses++;
+    memcpy(s_seen[port], raw, NP_PAD_BYTES);
+}
+
+uint32_t netplay_pad_presses(void)
+{
+    return s_presses;
+}
 static volatile int s_match, s_relay;
 
 int netplay_pad_active(void)
@@ -30,6 +54,7 @@ int netplay_pad(uint32_t port, uint8_t raw[18], int connected)
     }
     if ((int)port == my) {
         memcpy(raw, s_local, NP_PAD_BYTES);
+        count_presses(port, raw);
         return 1;
     }
     if (np_ports() >> port & 1) {
@@ -37,9 +62,11 @@ int netplay_pad(uint32_t port, uint8_t raw[18], int connected)
             memset(raw, 0, NP_PAD_BYTES);
         else
             np_get_pad((int)port, raw);
+        count_presses(port, raw);
         return 1;
     }
     memset(raw, 0, NP_PAD_BYTES);
+    count_presses(port, raw);
     return 0;
 }
 

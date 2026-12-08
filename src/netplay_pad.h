@@ -35,6 +35,13 @@ int netplay_pad(uint32_t port, uint8_t raw[18], int connected);
  * one. */
 uint32_t netplay_pad_mask(uint32_t local_mask);
 
+/* Button presses the title has read on any port since the session began
+ * (a digital button going down, an analog one passing 32): every machine
+ * reads the same presses in the same order, so the count matches between
+ * them at the poll that reads a press. netplay_mod.c seeds the menus' rand
+ * from it. */
+uint32_t netplay_pad_presses(void);
+
 /* netplay_mod.c: a VS match runs (1) or not (0); relay: the remote ports
  * keep their pads during it. */
 void netplay_pad_set_match(int in_match, int relay);

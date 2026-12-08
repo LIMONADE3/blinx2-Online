@@ -182,9 +182,13 @@ extra_sections = ["D3D", "D3DX", "XGRPH", "DSOUND", "PSFD_I", "PSFD_B", "PSFD_P"
 # clamp reads is in the caller's frame; sub_00176150 (ent_player_update)
 # a pre and a post that put the speed table back. None skips. pow returns
 # its float in st0; ent_player_update returns none.
+# The netplay mod (docs/netplay.md): sub_002D4FF2, the CRT rand, gets a pre
+# that skips it while an online session is in the menus, returning the
+# session's shared sequence (so a Shuffle draws the same on every machine).
+# rand returns its int in eax.
 [mods]
-hook_functions = ["0x00042190", "0x000177F0", "0x000178C0", "0x00018030", "0x00018250", "0x00017330", "0x00047A00", "0x00048600", "0x0004E700", "0x0008BFD0", "0x00163160", "0x001636C0", "0x00165630", "0x001A0260", "0x00176150", "0x002D675C"]
-no_st0 = ["0x0004E700", "0x0008BFD0", "0x001A0260", "0x00176150"]
+hook_functions = ["0x00042190", "0x000177F0", "0x000178C0", "0x00018030", "0x00018250", "0x00017330", "0x00047A00", "0x00048600", "0x0004E700", "0x0008BFD0", "0x00163160", "0x001636C0", "0x00165630", "0x001A0260", "0x00176150", "0x002D675C", "0x002D4FF2"]
+no_st0 = ["0x0004E700", "0x0008BFD0", "0x001A0260", "0x00176150", "0x002D4FF2"]
 st0 = ["0x002D675C"]
 
 [build]

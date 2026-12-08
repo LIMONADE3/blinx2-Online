@@ -124,6 +124,7 @@ static np_sock s_listen = NP_BAD_SOCK;
 static struct link s_links[MAX_LINKS];
 static int s_refused;           /* client: the host said no; stop retrying */
 static int s_go;                /* the host started: np_started */
+static uint32_t s_seed;         /* the host's seed, with the start */
 static int s_retry_after_loss;  /* client: the link dropped; wait before the next try */
 
 static void event_locked(const char *fmt, ...)
@@ -245,15 +246,29 @@ void np_send_pad(const uint8_t pad[NP_PAD_BYTES])
     unlock();
 }
 
-void np_go(void)
+void np_go(uint32_t seed)
 {
+    uint8_t p[4];
+
     lock();
     if (s_running && s_cfg.role == NP_HOST && !s_go) {
         s_go = 1;
-        queue_all(NP_GO, NULL, 0, NULL);
+        s_seed = seed;
+        np_put32(p, seed);
+        queue_all(NP_GO, p, sizeof p, NULL);
         event_locked("the host started the game");
     }
     unlock();
+}
+
+uint32_t np_seed(void)
+{
+    uint32_t v;
+
+    lock();
+    v = s_go ? s_seed : 0;
+    unlock();
+    return v;
 }
 
 int np_started(void)
@@ -485,6 +500,7 @@ static void client_message(struct link *l, uint8_t type, const uint8_t *p, size_
         s_state_seq[p[0]] = np_get32(p + 1);
     } else if (type == NP_GO) {
         s_go = 1;
+        s_seed = n >= 4 ? np_get32(p) : 0;
         event_locked("the host started the game");
     } else if (type == NP_REFUSE && n >= 1) {
         static const char *const why[] = { "", "the lobby is full",
@@ -929,6 +945,7 @@ int np_start(const struct np_config *cfg)
     s_stop = 0;
     s_refused = 0;
     s_go = 0;
+    s_seed = 0;
     s_mask = 0;
     s_my_port = -1;
     memset(s_names, 0, sizeof s_names);

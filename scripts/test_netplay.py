@@ -235,7 +235,7 @@ int main(int argc, char **argv)
     while (np_next_event(ev, sizeof ev))
         printf("EVENT %s\n", ev);
     if (argc > 5 && !strcmp(argv[5], "go"))
-        np_go();
+        np_go(0xC0FFEEu);
     printf("PORT %d MASK %x\n", my, np_ports());
     fflush(stdout);
     if (my < 0) { np_stop(); return 0; }
@@ -276,7 +276,7 @@ int main(int argc, char **argv)
                got[0xEC], got[0x157], n && p != my ? seq > 100 : 0, nm);
     }
     printf("MASKVIEW %x\n", netplay_pad_mask(0x1));
-    printf("STARTED %d\n", np_started());
+    printf("STARTED %d SEED %08X\n", np_started(), np_seed());
     fflush(stdout);
     nap(hold);
     while (np_next_event(ev, sizeof ev))
@@ -446,8 +446,8 @@ def test_session_start_closes_the_lobby():
         late = run(f"join:127.0.0.1:{port}", "L", 2, 0)
         outs = [p.communicate(timeout=30)[0] for p in (host, client, late)]
     host_out, client_out, late_out = outs
-    assert "STARTED 1" in host_out, host_out
-    assert "STARTED 1" in client_out, client_out
+    assert "STARTED 1 SEED 00C0FFEE" in host_out, host_out
+    assert "STARTED 1 SEED 00C0FFEE" in client_out, client_out   # the seed travels with the start
     assert "the host started the game" in client_out, client_out
     assert "refused: the game already started" in late_out, late_out
     assert "refused a player: the game already started" in host_out, host_out

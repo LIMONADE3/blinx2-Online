@@ -44,7 +44,11 @@ void np_name(int port, char out[NP_NAME]);
 
 /* The host: start the game. The clients get NP_GO, the lobby closes to
  * new players (they are refused: the game started). */
-void np_go(void);
+void np_go(uint32_t seed);
+
+/* The seed the host started with (np_go's; a client's from NP_GO), or 0
+ * before the start. */
+uint32_t np_seed(void);
 
 /* Whether the host started (on the host, after np_go; on a client, once
  * NP_GO arrived). Cleared when the link to the host drops. */

@@ -25,7 +25,7 @@
 #include <stdint.h>
 
 #define NP_MAGIC        0x4E325842u     /* "BX2N" */
-#define NP_VERSION      2u
+#define NP_VERSION      3u
 #define NP_PORTS        4
 #define NP_PAD_BYTES    18              /* the title's XINPUT_GAMEPAD packing */
 #define NP_NAME         16
@@ -45,7 +45,7 @@ enum np_type {
     NP_STATE   = 5,     /* any: port u8, seq u32, blob (np_state_pack) */
     NP_REFUSE  = 6,     /* H->C: reason u8 (NP_REFUSE_*), then the host closes */
     NP_BYE     = 7,     /* any: nothing */
-    NP_GO      = 8      /* H->C: the host started; leave the lobby screen */
+    NP_GO      = 8      /* H->C: the host started; seed u32 (the menus' shared rand) */
 };
 
 enum { NP_REFUSE_FULL = 1, NP_REFUSE_VERSION = 2, NP_REFUSE_MAGIC = 3, NP_REFUSE_STARTED = 4 };

@@ -151,6 +151,12 @@ In your settings file, under `[mods]` (quote the keys):
   port 0 while it is open (`input_capture`), and carries out what each
   key returns. The host's start is a message of its own (`NP_GO`): every
   card closes on it, and the lobby then refuses newcomers.
+- Menus' random picks: each machine runs its own menus, so a guest
+  team's Shuffle drew from each machine's own `rand`. In a started
+  session, out of a match, `rand` (`0x2D4FF2`, a mod hook slot) returns a
+  shared sequence instead, restarted from the host's seed (sent with the
+  start) and the number of button presses read so far, which every
+  machine reaches at the same press.
 - `src/netplay_pad.c`: from `cat_pad_get_state`, last. This machine's pad
   goes to its own port and to the others; every other port reads its
   owner's pad, so every title sees the same players on the same ports.
@@ -158,7 +164,8 @@ In your settings file, under `[mods]` (quote the keys):
   frame and writes the others' after `ent_player_update` (`0x176150`).
   For the own view it copies the camera that follows its own player
   (`cam_state +0x78`) into the first slot of the camera set `0x4B2718`
-  and sets the set's count (`+8`) and the view count `0xAF0EE0` to 1,
+  and sets the set's count (`+8`), the view count `0xAF0EE0` and the
+  count the stage render copies into it every frame (`0xAE7408`) to 1,
   as a single-player stage has them; both go back after the match and
   before each stage setup (`sub_000606F0`).
 
