@@ -200,6 +200,8 @@ static uint8_t s_view_entry0[CAM_STATE];
 static int s_view_rewritten;
 static int s_view_tried;                /* this match: one collapse attempt */
 static int s_remap_to;                  /* the own view's player (see k_view_readers), or 0 */
+static uint32_t s_view_target;          /* the own view's camera target: this player's record */
+static int s_retargets;
 
 static inline uint32_t rd32(uint32_t va) { return XBOX_MOD_MEM32(s_api, va); }
 static inline uint8_t *at(uint32_t va) { return (uint8_t *)(s_api->mem + va); }
@@ -338,8 +340,15 @@ static void cam_lookup_pre(struct xbox_mod_call *c, void *user)
     int32_t i;
 
     (void)user;
-    if (s_lookup_k < 0 || !s_view_on || c->ecx != VA_CAM_VIEWS || s_api->version < 12)
+    if (s_lookup_k < 0 || !s_view_on)
         return;
+    if (c->ecx != VA_CAM_VIEWS || s_api->version < 12) {
+        static int said;
+        if (!said++)
+            s_api->log(&s_mod, "camera lookup in another player's update: ecx %08X, api %u: not answered",
+                       c->ecx, s_api->version);
+        return;
+    }
     base = rd32(VA_CAM_VIEWS);
     if (base != s_view_array)
         return;
@@ -441,6 +450,7 @@ static void view_restore(const char *why)
         return;
     s_view_on = 0;
     s_remap_to = 0;
+    s_view_target = 0;
     if (rd32(VA_CAM_VIEWS) != s_view_array || !s_view_array) {
         s_api->log(&s_mod, "own view: the camera set moved (%s); left as the game made it", why);
         return;
@@ -505,7 +515,29 @@ static void view_collapse(int k)
     s_view_on = 1;
     s_view_rewritten = 0;
     s_remap_to = k;                     /* view k is player k's (the setup's camera loop) */
+    s_view_target = rec;
+    s_retargets = 0;
     s_api->log(&s_mod, "own view on: view %d of %u (view count was %u) for record %d", m, count, n, k);
+}
+
+/* The drawn camera keeps following this machine's player. The game aims
+ * its cameras again when play starts after the intro (camera i at player
+ * i, sub_0002E080, with the view counts), and with one camera that put
+ * player 1 in front of every machine: the client's log showed entry 0's
+ * target turn from 0xCD3070 to 0xCD2440 on that frame. The camera eases
+ * toward its target, so a retarget glides back. */
+static void view_aim(void)
+{
+    uint32_t arr = rd32(VA_CAM_VIEWS);
+
+    if (!s_view_on || !s_view_target || arr != s_view_array)
+        return;
+    if (rd32(arr + CAM_TARGET) != s_view_target) {
+        if (!s_retargets++)
+            s_api->log(&s_mod, "own view: the game aimed the camera at %08X; back to %08X",
+                       rd32(arr + CAM_TARGET), s_view_target);
+        XBOX_MOD_MEM32(s_api, arr + CAM_TARGET) = s_view_target;
+    }
 }
 
 /* Every frame of a match: the counts stay 1 (the game may write them). */
@@ -519,6 +551,7 @@ static void view_hold(void)
         s_api->log(&s_mod, "own view: the game rebuilt its cameras; collapsing again");
         return;
     }
+    view_aim();
     if (rd32(VA_CAM_VIEWS + 8u) != 1 || rd32(VA_VIEW_COUNT) != 1 || rd32(VA_VIEWS_WANTED) != 1) {
         if (!s_view_rewritten++)
             s_api->log(&s_mod, "own view: the game set the counts back (%u, %u, %u); holding 1",
@@ -606,6 +639,7 @@ static void render_pre(struct xbox_mod_call *c, void *user)
         XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = 1;
         XBOX_MOD_MEM32(s_api, VA_VIEW_COUNT) = 1;
         XBOX_MOD_MEM32(s_api, VA_VIEWS_WANTED) = 1;
+        view_aim();
     }
 }
 
