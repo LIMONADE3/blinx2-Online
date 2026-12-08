@@ -108,6 +108,7 @@ In your settings file, under `[mods]` (quote the keys):
 "netplay.view" = "own"                # or "split"
 "netplay.owners" = ""                 # e.g. "0,1,2,3"
 "netplay.trace" = ""                  # e.g. "netplay-trace.tsv"
+"netplay.hud_trace" = ""              # e.g. 'E:\b2\hud-trace.txt': one match frame's HUD draws
 ```
 
 - **prompt**: `off` leaves VS local without asking; F8 still opens the

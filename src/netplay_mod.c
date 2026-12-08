@@ -945,6 +945,88 @@ static void watch_vs(uint32_t team)
     menu_open(NPUI_MODE);
 }
 
+/* ── mods."netplay.hud_trace": the HUD a match draws, once ────────────────
+ *
+ * Every HUD piece goes through the sprite add (sub_00042190). With a file
+ * set, three seconds into a match, one frame of those calls is written
+ * there: the return address, the code addresses found on the stack above
+ * it (the callers), the first arguments, and the first two vertices of
+ * any argument that points at memory (x, y as floats). That shows which
+ * calls draw the VS bar and the timer, and where. */
+
+#define VA_SPRITE_ADD 0x00042190u
+
+static FILE *s_hud_trace;
+static uint32_t s_hud_trace_at;          /* the s_frame to trace, 0: not set */
+static int s_hud_tracing, s_hud_traced, s_hud_n;
+
+static int code_va(uint32_t v)
+{
+    return v >= 0x00011000u && v < 0x00360000u;
+}
+
+static void sprite_pre(struct xbox_mod_call *c, void *user)
+{
+    uint32_t sp = c->esp, ret = rd32(sp);
+    int n = 0;
+
+    (void)user;
+    if (!s_hud_tracing || !s_hud_trace)
+        return;
+    s_hud_n++;
+    fprintf(s_hud_trace, "%u ret %08X callers", s_frame, ret);
+    for (uint32_t off = 4; off < 0x400 && n < 6; off += 4) {
+        uint32_t v = rd32(sp + off);
+        if (code_va(v) && v != ret) {
+            fprintf(s_hud_trace, " %08X", v);
+            n++;
+        }
+    }
+    fprintf(s_hud_trace, " args");
+    for (int i = 1; i <= 6; i++)
+        fprintf(s_hud_trace, " %08X", rd32(sp + 4u * (uint32_t)i));
+    for (int i = 1; i <= 4; i++) {
+        uint32_t a = rd32(sp + 4u * (uint32_t)i);
+        float v[4];
+        if (a < 0x00010000u || a >= 0x04000000u || (a & 3u))
+            continue;
+        memcpy(v, at(a), 8);
+        memcpy(v + 2, at(a + 16u), 8);
+        if (v[0] == v[0] && v[0] > -2000.0f && v[0] < 2000.0f && v[1] > -2000.0f && v[1] < 2000.0f)
+            fprintf(s_hud_trace, " a%d@%08X(%.1f,%.1f)(%.1f,%.1f)", i, a, (double)v[0], (double)v[1],
+                    (double)v[2], (double)v[3]);
+    }
+    fprintf(s_hud_trace, "\n");
+}
+
+/* From on_frame: arms the traced frame and ends it. */
+static void hud_trace_frame(void)
+{
+    if (!s_hud_trace || s_hud_traced)
+        return;
+    if (s_hud_tracing) {
+        s_hud_tracing = 0;
+        s_hud_traced = 1;
+        fprintf(s_hud_trace, "# %d sprite adds in frame %u (view count %u, views wanted %u, players %u, "
+                "my view %d)\n", s_hud_n, s_hud_trace_at, rd32(VA_VIEW_COUNT), rd32(VA_VIEWS_WANTED),
+                rd32(VA_N_PLAYERS), s_remap_to);
+        fflush(s_hud_trace);
+        s_api->log(&s_mod, "hud trace: %d sprite adds written", s_hud_n);
+        return;
+    }
+    if (!s_in_match) {
+        s_hud_trace_at = 0;
+        return;
+    }
+    if (!s_hud_trace_at)
+        s_hud_trace_at = s_frame + 90;  /* three seconds in */
+    if (s_frame == s_hud_trace_at) {
+        s_hud_tracing = 1;
+        s_hud_n = 0;
+        fprintf(s_hud_trace, "# frame %u: ret callers... args a<n>@addr(x,y)(x,y)\n", s_frame);
+    }
+}
+
 static void card(void)
 {
     char text[sizeof s_shown], nm[NP_NAME];
@@ -1097,6 +1179,7 @@ static void on_frame(void *user)
             break;
         }
     }
+    hud_trace_frame();
     card();
 }
 
@@ -1123,7 +1206,7 @@ static void shutdown_mod(void)
 static int init(const struct xbox_mod_api *api)
 {
     struct np_config cfg;
-    const char *session, *fields, *owners, *trace, *name, *hosts;
+    const char *session, *fields, *owners, *trace, *name, *hosts, *hud_trace;
 
     s_api = api;
     api->cfg_bind_env("mods.netplay.session", RENV_NETPLAY);
@@ -1134,6 +1217,7 @@ static int init(const struct xbox_mod_api *api)
     owners = api->cfg_string("mods.netplay.owners", "");
     trace = api->cfg_string("mods.netplay.trace", "");
     hosts = api->cfg_string("mods.netplay.hosts", "");
+    hud_trace = api->cfg_string("mods.netplay.hud_trace", "");
     s_tcp_port = (uint16_t)api->cfg_int("mods.netplay.port", NP_DEFAULT_PORT);
     if (!s_tcp_port)
         s_tcp_port = NP_DEFAULT_PORT;
@@ -1183,6 +1267,13 @@ static int init(const struct xbox_mod_api *api)
         if (missing)
             api->log(&s_mod, "%d view hooks missing: the own view may show player 1's camera and HUD",
                      missing);
+    }
+    if (hud_trace[0]) {
+        s_hud_trace = fopen(hud_trace, "w");
+        if (!s_hud_trace)
+            api->log(&s_mod, "cannot write the HUD trace %s", hud_trace);
+        else if (!api->hook(VA_SPRITE_ADD, sprite_pre, NULL, 0, NULL))
+            api->log(&s_mod, "no hook on the sprite add: no HUD trace");
     }
     if (!api->hook(VA_RAND, rand_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
         api->log(&s_mod, "no hook on rand (0x%08X): the menus' random picks are each machine's own",
