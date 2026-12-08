@@ -25,4 +25,21 @@ static inline void cat_pad_pack(const XBOX_GAMEPAD *g, uint8_t out[18])
     }
 }
 
+/* The other way: an 18-byte XINPUT_GAMEPAD back into an XBOX_GAMEPAD, for
+ * the online VS mode, which hands a port the pad another machine sent
+ * (netplay_pad.c). cat_pad_unpack(cat_pad_pack(g)) is g. */
+static inline void cat_pad_unpack(const uint8_t in[18], XBOX_GAMEPAD *g)
+{
+    SHORT ax[4];
+
+    g->wButtons = (WORD)(in[0] | in[1] << 8);
+    memcpy(g->bAnalogButtons, in + 2, 8);
+    for (int i = 0; i < 4; i++)
+        ax[i] = (SHORT)(uint16_t)(in[10 + 2 * i] | in[11 + 2 * i] << 8);
+    g->sThumbLX = ax[0];
+    g->sThumbLY = ax[1];
+    g->sThumbRX = ax[2];
+    g->sThumbRY = ax[3];
+}
+
 #endif /* CAT_PAD_PACK_H */

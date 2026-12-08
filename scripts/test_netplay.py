@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Tests for the Online VS mode's wire format, session and pad routing
+(src/netplay_proto.c, src/netplay_net.c, src/netplay_pad.c; docs/netplay.md).
+
+The wire format runs alone: field lists, the state blob's pack and apply
+(and its refusals: a field outside the record writes nothing), the
+stream's reassembly across any split, the owners list, the record index
+and the player-to-port mapping. Then real sessions on loopback, each
+machine its own process: a host and three clients get ports 1..3, every
+port's pad and state reaches every other machine through the host's
+relay, the routing gives each title the same players on the same ports,
+a fifth machine is refused as the lobby is full, and a client that leaves
+is seen leaving. Then the glue: the mod is registered last, the pad
+routing sits last in cat_pad_get_state, and the keys are documented.
+
+  python3 scripts/test_netplay.py
+  uv run pytest scripts/test_netplay.py
+
+The C tests skip when no C compiler is on PATH. The sessions use POSIX
+sockets, so they skip on Windows.
+"""
+
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+import pytest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.join(HERE, "..")
+SRC = os.path.join(ROOT, "src")
+
+CC = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+need_cc = pytest.mark.skipif(CC is None, reason="no C compiler on PATH")
+need_posix = pytest.mark.skipif(os.name == "nt", reason="the session test uses POSIX sockets")
+
+PROTO_DRIVER = r"""
+#include <stdio.h>
+#include <string.h>
+#include "netplay_proto.h"
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+int main(void)
+{
+    struct np_field f[NP_MAX_FIELDS];
+    uint8_t rec[NP_RECORD], dst[NP_RECORD], blob[NP_MAX_MSG];
+    int owners[NP_PORTS], n;
+    size_t b;
+
+    /* field lists */
+    CHECK(np_fields_parse("0x34+4,0xEC+24, 0x130-0x144", f, NP_MAX_FIELDS) == 3);
+    CHECK(f[0].off == 0x34 && f[0].len == 4);
+    CHECK(f[1].off == 0xEC && f[1].len == 24);
+    CHECK(f[2].off == 0x130 && f[2].len == 0x14);
+    CHECK(np_fields_bytes(f, 3) == 4 + 24 + 0x14);
+    CHECK(np_fields_parse("", f, NP_MAX_FIELDS) == 0);
+    CHECK(np_fields_parse("0x300+12", f, NP_MAX_FIELDS) == 1);    /* ends at the record's end */
+    CHECK(np_fields_parse("0x300+13", f, NP_MAX_FIELDS) == -1);   /* past it */
+    CHECK(np_fields_parse("0x30C+1", f, NP_MAX_FIELDS) == -1);
+    CHECK(np_fields_parse("4+0", f, NP_MAX_FIELDS) == -1);
+    CHECK(np_fields_parse("8-8", f, NP_MAX_FIELDS) == -1);
+    CHECK(np_fields_parse("8-4", f, NP_MAX_FIELDS) == -1);
+    CHECK(np_fields_parse("4+4,", f, NP_MAX_FIELDS) == -1);
+    CHECK(np_fields_parse("4+4;8+4", f, NP_MAX_FIELDS) == -1);
+    CHECK(np_fields_parse("x+4", f, NP_MAX_FIELDS) == -1);
+    CHECK(np_fields_parse("0+4,4+4,8+4", f, 2) == -1);
+
+    /* pack and apply */
+    for (int i = 0; i < (int)NP_RECORD; i++)
+        rec[i] = (uint8_t)(i * 7 + 3);
+    n = np_fields_parse("0x34+4,0xEC+24,0x154+4", f, NP_MAX_FIELDS);
+    b = np_state_pack(rec, f, n, blob, sizeof blob);
+    CHECK(b == 1 + 3 * 4 + 32);
+    memset(dst, 0xEE, sizeof dst);
+    CHECK(np_state_apply(blob, b, dst, sizeof dst) == 3);
+    CHECK(memcmp(dst + 0x34, rec + 0x34, 4) == 0);
+    CHECK(memcmp(dst + 0xEC, rec + 0xEC, 24) == 0);
+    CHECK(memcmp(dst + 0x154, rec + 0x154, 4) == 0);
+    CHECK(dst[0x33] == 0xEE && dst[0x38] == 0xEE && dst[0x104] == 0xEE && dst[0x158] == 0xEE);
+    CHECK(np_state_pack(rec, f, n, blob, 20) == 0);                 /* does not fit */
+
+    /* a blob that is short, long, or reaches outside: nothing written */
+    memset(dst, 0xEE, sizeof dst);
+    CHECK(np_state_apply(blob, b - 1, dst, sizeof dst) == -1);
+    CHECK(np_state_apply(blob, 0, dst, sizeof dst) == -1);
+    {
+        uint8_t big[NP_MAX_MSG];
+        memcpy(big, blob, b);
+        big[b] = 0;
+        CHECK(np_state_apply(big, b + 1, dst, sizeof dst) == -1);
+        /* the last field moved past the record: the first must not land */
+        np_put16(big + 1 + 4 + 4 + 4 + 24, 0x30A);
+        CHECK(np_state_apply(big, b, dst, sizeof dst) == -1);
+    }
+    for (int i = 0; i < (int)NP_RECORD; i++)
+        CHECK(dst[i] == 0xEE);
+
+    /* the stream: messages split anywhere come out whole */
+    {
+        uint8_t stream[4096], m[NP_MAX_MSG + 3];
+        size_t len = 0, k;
+        struct np_reader r;
+        int got = 0;
+
+        len += np_msg(NP_PAD, "\x01" "abcdefghijklmnopqr", 19, stream + len, sizeof stream - len);
+        len += np_msg(NP_STATE, blob, b, stream + len, sizeof stream - len);
+        len += np_msg(NP_BYE, NULL, 0, stream + len, sizeof stream - len);
+        CHECK(np_msg(NP_STATE, blob, NP_MAX_MSG, m, sizeof m) == 0);
+        for (size_t step = 1; step <= len; step++) {
+            memset(&r, 0, sizeof r);
+            got = 0;
+            for (size_t at = 0; at < len;) {
+                size_t chunk = len - at < step ? len - at : step, used = 0;
+                while (used < chunk) {
+                    uint8_t type;
+                    const uint8_t *p;
+                    size_t pl;
+                    k = np_reader_feed(&r, stream + at + used, chunk - used);
+                    used += k;
+                    while (np_reader_next(&r, &type, &p, &pl)) {
+                        if (got == 0) CHECK(type == NP_PAD && pl == 19 && p[0] == 1 && p[18] == 'r');
+                        if (got == 1) CHECK(type == NP_STATE && pl == b && !memcmp(p, blob, b));
+                        if (got == 2) CHECK(type == NP_BYE && pl == 0);
+                        got++;
+                    }
+                }
+                at += chunk;
+            }
+            CHECK(got == 3);
+        }
+        /* a length past the limit marks the link bad */
+        memset(&r, 0, sizeof r);
+        np_put16(m, NP_MAX_MSG + 1);
+        np_reader_feed(&r, m, 2);
+        CHECK(r.bad);
+        memset(&r, 0, sizeof r);
+        np_put16(m, 0);
+        np_reader_feed(&r, m, 2);
+        CHECK(r.bad);
+    }
+
+    /* owners */
+    CHECK(np_owners_parse("0,1,2,3", owners) == 4 && owners[3] == 3);
+    CHECK(np_owners_parse("2, 0", owners) == 2 && owners[0] == 2 && owners[1] == 0 && owners[2] == -1);
+    CHECK(np_owners_parse("", owners) == 0 && owners[0] == -1);
+    CHECK(np_owners_parse("4", owners) == -1 && owners[0] == -1);
+    CHECK(np_owners_parse("0,1,2,3,0", owners) == -1);
+    CHECK(np_owners_parse("1,,2", owners) == -1);
+
+    /* the walk's mapping: index[(id / 4) % 4], truncating */
+    {
+        const uint32_t ix[4] = { 2, 0, 3, 1 };
+        const uint32_t bad[4] = { 9, 0, 0, 0 };
+        CHECK(np_player_port(0, ix) == 2);
+        CHECK(np_player_port(4, ix) == 0);
+        CHECK(np_player_port(13, ix) == 1);
+        CHECK(np_player_port(16, ix) == 2);
+        CHECK(np_player_port(-1, ix) == 2);      /* -1 / 4 is 0 */
+        CHECK(np_player_port(-4, ix) == -1);
+        CHECK(np_player_port(0, bad) == -1);
+    }
+
+    /* the record a call is about */
+    {
+        const uint32_t base = 0xCD2440;
+        uint32_t c1[3] = { 0x1234, base + 2 * NP_RECORD, 0 };
+        uint32_t c2[3] = { base + 1, base + 4 * NP_RECORD, base - NP_RECORD };
+        uint32_t c3[2] = { base + 3 * NP_RECORD, base };
+        CHECK(np_record_index(base, c1, 3) == 2);
+        CHECK(np_record_index(base, c2, 3) == -1);
+        CHECK(np_record_index(base, c3, 2) == 3);
+    }
+
+    printf(fails ? "FAILED %d\n" : "ALL OK\n", fails);
+    return fails != 0;
+}
+"""
+
+# One machine of a session: host or join on a port, one name. Each machine
+# sends a pad of its port's bytes and a state whose record bytes are its
+# port, then checks what came from the others and what the title would see
+# on each port, prints a line per finding and leaves.
+SESSION_DRIVER = r"""
+#define _DEFAULT_SOURCE 1
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "netplay_net.h"
+#include "netplay_pad.h"
+
+static void nap(int ms) { struct timespec t = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&t, NULL); }
+
+int main(int argc, char **argv)
+{
+    struct np_config cfg;
+    char spec[64], ev[96];
+    int want = atoi(argv[3]), hold = atoi(argv[4]), my = -1;
+    uint8_t rec[NP_RECORD], blob[NP_MAX_MSG];
+    struct np_field f[2];
+    int nf = np_fields_parse("0xEC+24,0x154+4", f, 2);
+
+    if (argc < 5)
+        return 2;
+    snprintf(spec, sizeof spec, "%s", argv[1]);
+    if (!np_config_parse(spec, &cfg)) { printf("BADCFG\n"); return 1; }
+    snprintf(cfg.name, sizeof cfg.name, "%s", argv[2]);
+    if (!np_start(&cfg)) { printf("NOSTART\n"); return 1; }
+
+    /* wait for the lobby to hold `want` players */
+    for (int t = 0; t < 1000; t++) {
+        my = np_my_port();
+        if (my >= 0 && __builtin_popcount(np_ports()) >= want)
+            break;
+        int refused = 0;
+        while (np_next_event(ev, sizeof ev)) {
+            printf("EVENT %s\n", ev);
+            refused |= strstr(ev, "refused") != NULL;
+        }
+        if (refused)
+            break;
+        nap(10);
+    }
+    while (np_next_event(ev, sizeof ev))
+        printf("EVENT %s\n", ev);
+    printf("PORT %d MASK %x\n", my, np_ports());
+    fflush(stdout);
+    if (my < 0) { np_stop(); return 0; }
+
+    memset(rec, my + 1, sizeof rec);
+    for (int t = 0; t < 150; t++) {      /* 1.5 s of frames */
+        uint8_t pad[NP_PAD_BYTES];
+        size_t n;
+
+        memset(pad, 0x10 + my, sizeof pad);
+        /* the title reads port 0 first, as it does every frame */
+        for (uint32_t port = 0; port < 4; port++) {
+            uint8_t raw[18];
+            memcpy(raw, pad, 18);
+            netplay_pad(port, raw, port == 0);
+        }
+        n = np_state_pack(rec, f, nf, blob, sizeof blob);
+        np_send_state((uint32_t)t, blob, n);
+        nap(10);
+    }
+    for (int p = 0; p < 4; p++) {
+        uint8_t raw[18], st[NP_MAX_MSG], got[NP_RECORD];
+        uint32_t seq = 0;
+        size_t n;
+        int con;
+        char nm[NP_NAME];
+
+        /* port 0 carries this machine's pad, as the title's read does;
+         * any other port's input must be replaced */
+        memset(raw, p == 0 ? 0x10 + my : 0x77, sizeof raw);
+        con = netplay_pad((uint32_t)p, raw, p == 0);
+        np_name(p, nm);
+        n = np_get_state(p, st, sizeof st, &seq);
+        memset(got, 0, sizeof got);
+        if (n)
+            np_state_apply(st, n, got, sizeof got);
+        printf("SEE %d con=%d pad=%02x state=%02x/%02x seq_ok=%d name=%s\n", p, con, raw[0],
+               got[0xEC], got[0x157], n && p != my ? seq > 100 : 0, nm);
+    }
+    printf("MASKVIEW %x\n", netplay_pad_mask(0x1));
+    fflush(stdout);
+    nap(hold);
+    while (np_next_event(ev, sizeof ev))
+        printf("EVENT %s\n", ev);
+    np_stop();
+    printf("DONE\n");
+    return 0;
+}
+"""
+
+
+def _compile(driver, sources, out):
+    d = os.path.dirname(out)
+    c = os.path.join(d, os.path.basename(out) + ".c")
+    with open(c, "w") as f:
+        f.write(driver)
+    cmd = [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", SRC, c]
+    cmd += [os.path.join(SRC, s) for s in sources]
+    cmd += ["-o", out, "-lpthread"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+
+
+@need_cc
+def test_wire_format():
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "proto")
+        _compile(PROTO_DRIVER, ["netplay_proto.c"], exe)
+        r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and "ALL OK" in r.stdout, r.stdout + r.stderr
+
+
+def _free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    p = s.getsockname()[1]
+    s.close()
+    return p
+
+
+@need_cc
+@need_posix
+def test_session_four_players_relay_and_refusal():
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "session")
+        _compile(SESSION_DRIVER, ["netplay_proto.c", "netplay_net.c", "netplay_pad.c"], exe)
+        port = _free_port()
+        run = lambda spec, name, want, hold: subprocess.Popen(  # noqa: E731
+            [exe, spec, name, str(want), str(hold)], stdout=subprocess.PIPE, text=True)
+        host = run(f"host:{port}", "Hosty", 4, 4000)
+        time.sleep(0.3)
+        clients = [run(f"join:127.0.0.1:{port}", f"C{i}", 4, 300 + 600 * i) for i in range(3)]
+        time.sleep(0.8)
+        extra = run(f"join:localhost:{port}", "Late", 4, 0)
+        outs = [p.communicate(timeout=30)[0] for p in [host] + clients + [extra]]
+
+    host_out, c_outs, extra_out = outs[0], outs[1:4], outs[4]
+    assert "PORT 0 MASK f" in host_out, host_out
+    ports = sorted(int(re.search(r"PORT (\d+)", o).group(1)) for o in c_outs)
+    assert ports == [1, 2, 3], c_outs
+
+    for o in outs[:4]:
+        my = int(re.search(r"PORT (\d+)", o).group(1))
+        for p in range(4):
+            m = re.search(rf"SEE {p} con=(\d) pad=(\w\w) state=(\w\w)/(\w\w) seq_ok=(\d) name=(\S*)", o)
+            assert m, o
+            con, pad, s0, s1, seq_ok, name = m.groups()
+            assert con == "1", o
+            # every port reads its owner's pad: this machine's own on its port
+            assert int(pad, 16) == 0x10 + p, (my, p, o)
+            if p != my:
+                # the state the owner sent, relayed by the host for clients
+                assert int(s0, 16) == p + 1 and int(s1, 16) == p + 1, (my, p, o)
+                assert seq_ok == "1", (my, p, o)
+            assert name == ("Hosty" if p == 0 else name), o
+        assert "MASKVIEW f" in o, o
+
+    # the late fifth machine: refused, the lobby is full
+    assert "refused: the lobby is full" in extra_out, extra_out
+    assert "PORT -1" in extra_out, extra_out
+    assert "refused a player: the lobby is full" in host_out, host_out
+    # the clients leave one by one while the host still runs
+    assert host_out.count("left") >= 1, host_out
+    assert "joined as player 2" in host_out, host_out
+
+
+@need_cc
+@need_posix
+def test_off_passes_through():
+    """Outside a session the routing changes nothing."""
+    driver = r"""
+#include <stdio.h>
+#include <string.h>
+#include "netplay_pad.h"
+int main(void)
+{
+    uint8_t raw[18];
+    memset(raw, 0x42, sizeof raw);
+    int c = netplay_pad(1, raw, 1);
+    printf("%d %02x %x %d\n", c, raw[5], netplay_pad_mask(0x5), netplay_pad_active());
+    return 0;
+}
+"""
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "off")
+        _compile(driver, ["netplay_proto.c", "netplay_net.c", "netplay_pad.c"], exe)
+        r = subprocess.run([exe], capture_output=True, text=True, timeout=30)
+    assert r.stdout.strip() == "1 42 5 0", r.stdout
+
+
+@need_cc
+@need_posix
+def test_config_parse():
+    driver = r"""
+#include <stdio.h>
+#include "netplay_net.h"
+int main(int argc, char **argv)
+{
+    for (int i = 1; i < argc; i++) {
+        struct np_config c;
+        int ok = np_config_parse(argv[i], &c);
+        printf("%d %d %s %u\n", ok, c.role, c.addr[0] ? c.addr : "-", c.port);
+    }
+    return 0;
+}
+"""
+    cases = {
+        "": "1 0 - 27015",
+        "off": "1 0 - 27015",
+        "host": "1 1 - 27015",
+        "host:27100": "1 1 - 27100",
+        "host:0": "0 0 - 27015",
+        "host:99999": "0 0 - 27015",
+        "hostile": "0 0 - 27015",
+        "join:192.168.1.5": "1 2 192.168.1.5 27015",
+        "join:my.box:27016": "1 2 my.box 27016",
+        "join:[::1]:27017": "1 2 ::1 27017",
+        "join:[fe80::1]": "1 2 fe80::1 27015",
+        "join:": "0 0 - 27015",
+        "join:a:b": "0 0 - 27015",
+        "join:[::1": "0 0 - 27015",
+    }
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "cfg")
+        _compile(driver, ["netplay_proto.c", "netplay_net.c"], exe)
+        r = subprocess.run([exe] + list(cases), capture_output=True, text=True, timeout=30)
+    got = r.stdout.splitlines()
+    for (k, want), line in zip(cases.items(), got):
+        assert line == want, (k, line, want)
+
+
+def _read(*p):
+    with open(os.path.join(ROOT, *p), encoding="utf-8") as f:
+        return f.read()
+
+
+def test_glue():
+    main = _read("src", "main.c")
+    # registered, and last: its post must run after every other mod's
+    reg = re.findall(r"mods\[nm\+\+\] = (\w+)\(\);", main)
+    assert reg and reg[-1] == "netplay_mod", reg
+    m = re.search(r"mods\[(\d+)\];", main)
+    assert int(m.group(1)) == len(reg) + 1, (m.group(1), len(reg))
+
+    pad = _read("src", "pad_input.c")
+    body = pad[pad.index("int cat_pad_get_state("):]
+    body = body[: body.index("\n}\n")]
+    # the routing is the last change to g: after the record, before the packet number
+    assert body.index("usb_gamepad_game_record") < body.index("netplay_pad(port")
+    assert body.index("netplay_pad(port") < body.index("g_packet[port]++")
+    assert "netplay_pad_mask(connected_mask_now())" in pad
+
+    cmake = _read("CMakeLists.txt")
+    for s in ("netplay_proto.c", "netplay_net.c", "netplay_pad.c", "netplay_mod.c"):
+        assert f"src/{s}" in cmake, s
+    assert "ws2_32" in cmake
+
+
+def test_keys_documented():
+    env = _read("src", "env", "recomp_env_game.h")
+    doc = _read("docs", "env.md")
+    for k in ("RECOMP_NETPLAY", "RECOMP_NETPLAY_NAME"):
+        assert f'"{k}"' in env, k
+        assert f"| `{k}` | `{k}`" in doc, k
+    for k in ("netplay.enable", "netplay.session", "netplay.fields", "netplay.match_input",
+              "netplay.owners"):
+        assert f'mods."{k}"' in doc, k
+    assert '"mods.netplay.enable" = "on"' in _read("game.toml")
+    assert os.path.exists(os.path.join(ROOT, "docs", "netplay.md"))
+
+
+if __name__ == "__main__":
+    sys.exit(pytest.main([__file__, "-q"]))

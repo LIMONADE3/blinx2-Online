@@ -116,6 +116,10 @@ set(GAME_SOURCES
     src/shop_api_logic.c
     src/shop_api.c
     src/shop_mod.c
+    src/netplay_proto.c
+    src/netplay_net.c
+    src/netplay_pad.c
+    src/netplay_mod.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c
     # src/custom_renderer.c
@@ -164,6 +168,13 @@ add_dependencies(${PROJECT_NAME} cat_config_default)
 
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
+# Online VS (src/netplay_net.c): Winsock on Windows, pthreads elsewhere.
+if(WIN32)
+    target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
+else()
+    find_package(Threads REQUIRED)
+    target_link_libraries(${PROJECT_NAME} PRIVATE Threads::Threads)
+endif()
 
 # The hud mod (src/hud_mod.c) embeds its HUD table: config/hud.toml as a
 # byte array in the build tree, so the exe carries the table it was tested

@@ -140,6 +140,7 @@
 #include "mouse.h"
 #include "pad_slots.h"
 #include "pad_pack.h"
+#include "netplay_pad.h" /* the online VS mode: which pad each port reads */
 #if __has_include("guest_time.h")
 #include "guest_time.h" /* the virtual clock (RECOMP_DEBUG=deterministic) */
 #define CAT_HAVE_GUEST_TIME 1
@@ -1387,7 +1388,7 @@ uint32_t cat_pad_connected_mask(void)
     uint32_t m;
     init_once();
     LOCK();
-    m = connected_mask_now();
+    m = netplay_pad_mask(connected_mask_now());
     if (m != g_mask_last) {
         g_mask_last = m;
         fprintf(stderr, "[INPUT] t=%.3f ports=0x%X wall=%.6f\n", t_now(), m, wall_s());
@@ -1634,6 +1635,15 @@ int cat_pad_get_state(uint32_t port, uint8_t out[18], uint32_t *packet)
      * a port never pressed writes nothing. */
     usb_gamepad_game_record((int)port, &g);
 #endif
+    /* Online VS (RECOMP_NETPLAY): this machine's player on the port the
+     * host gave it, the other players' pads as their machines sent them
+     * (netplay_pad.h). Last, so the title sees exactly what was sent. */
+    if (netplay_pad_active()) {
+        uint8_t raw[18];
+        cat_pad_pack(&g, raw);
+        connected = netplay_pad(port, raw, connected);
+        cat_pad_unpack(raw, &g);
+    }
     /* The packet number moves only when the state does, as on hardware. */
     if (memcmp(&g, &g_last[port], sizeof g)) {
         g_last[port] = g;

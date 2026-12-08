@@ -72,6 +72,7 @@
 #include "walls_mod.h"
 #include "fdm_mod.h"
 #include "speed_mod.h"
+#include "netplay_mod.h"
 #include "collision_mod.h"
 #include "entities_mod.h"
 #include "shop_mod.h"
@@ -1445,7 +1446,7 @@ static void host_enhance_init(void)
     int fps, glow_off;
     double glow_k;
 #ifdef CAT_HAVE_MODS
-    static const struct xbox_mod *mods[14];   /* thirteen and the NULL */
+    static const struct xbox_mod *mods[15];   /* fourteen and the NULL */
     int nm = 0;
 
     /* A NULL entry ends the table, so each mod is added only when built
@@ -1480,6 +1481,10 @@ static void host_enhance_init(void)
         mods[nm++] = speed_mod();
     if (stage_edit_mod())
         mods[nm++] = stage_edit_mod();
+    /* Online VS last: its player-update hook's post must write a remote
+     * player's state after every other mod's post has run. */
+    if (netplay_mod())
+        mods[nm++] = netplay_mod();
     xbox_mod_register_table(mods);
 #else
     /* The golden check reads camera.free from the [ENHANCE] line, as with

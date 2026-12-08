@@ -1,0 +1,124 @@
+# Online VS (netplay)
+
+Online lobbies for the VS mode, over TCP. **Milestone 1: movement only.**
+Each player's machine runs the game and owns its own character: it sends
+where that character is, and every other machine draws it there. Shots,
+hits, health, items, crystals, time controls and scores are not shared
+yet, so each machine still decides those alone and they will disagree.
+
+## Play
+
+One player hosts, the others join. Everyone needs the same build.
+
+In `config/launch.env` (in the `config` folder beside your saves; [playing.md](playing.md) says where), or as environment variables:
+
+| Who | Line |
+|---|---|
+| Host | `RECOMP_NETPLAY=host` |
+| Each other player | `RECOMP_NETPLAY=join:<host's address>` |
+| Everyone (optional) | `RECOMP_NETPLAY_NAME=<your name>` |
+
+The host listens on **TCP port 27015**; `host:27100` and
+`join:<address>:27100` pick another. An IPv6 address goes in brackets:
+`join:[2001:db8::5]`.
+
+Over the internet the host forwards TCP 27015 on their router to their
+PC, and the others join the host's public address. Without port
+forwarding, a virtual LAN (Tailscale, ZeroTier) works: join the host's
+address on it.
+
+Then:
+
+1. Everyone starts the game. The host is player 1; the others get players
+   2 to 4 in the order they connect. A card at the top left (with the
+   in-game menu layer on) shows who is in, and a message pops up when
+   someone joins or leaves.
+2. Each machine uses one controller (or the keyboard), as if it were
+   player 1's; the game puts it on that machine's player.
+3. Go to VS from the title. Every machine sees every player's presses in
+   the menus, so pick characters and the stage together, as on one
+   console.
+4. In the match, each machine sends its own character's position and
+   motion every frame, and draws the others where their machines say.
+
+## What to send back after a test
+
+The game's log from the `logs` folder (on Windows `%LOCALAPPDATA%\BLiNX2\logs`; [playing.md](playing.md) lists the other systems). The useful lines:
+
+- `[NETPLAY] ...`: joins, leaves, refusals.
+- `[MOD netplay] team mode N, players N`: what the game reports when the
+  mode changes. VS should read team mode 3.
+- `[MOD netplay] VS match: syncing players` then
+  `players 0:id=..,port=.. 1:...`: which player record each machine
+  thinks belongs to which port. Each machine's own port must own its own
+  character. If the mapping is wrong, `mods."netplay.owners"` sets it by
+  hand (below), and the log tells us the right rule.
+
+And how it looked: does the other player move where they really are? Do
+they slide without walking (expected with `match_input = none`), jitter,
+or snap back?
+
+## Settings
+
+In your settings file, under `[mods]` (quote the keys):
+
+```toml
+[mods]
+"netplay.session" = "host"            # or "join:192.168.1.20"; RECOMP_NETPLAY wins
+"netplay.name" = "Sam"
+"netplay.fields" = "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4"
+"netplay.match_input" = "none"        # or "relay"
+"netplay.remote" = "overwrite"        # or "skip"
+"netplay.owners" = ""                 # e.g. "0,1,2,3"
+"netplay.trace" = ""                  # e.g. "netplay-trace.tsv"
+```
+
+- **fields**: the byte ranges of a player record (`0xCD2440 + i * 0x30C`)
+  each machine sends for its own player: `off+len` or `lo-hi`. The default
+  is the movement state (`+0x34`), position and previous position
+  (`+0xEC`, `+0xF8`), velocity (`+0x130`, `+0x138`, `+0x140`) and run
+  speed (`+0x154`). Facing and animation are not in it yet: their offsets
+  are not known. Every machine applies what it receives, so the sender's
+  list is the one that counts.
+- **match_input**: `none` makes the other players' pads read released in
+  a match, so their characters move only by the state received. `relay`
+  also feeds their pads to their characters, which brings their run and
+  jump animations, corrected by the state every frame. Try both.
+- **remote**: `overwrite` lets the game update the other players, then
+  writes the received state over them. `skip` does not run the other
+  players' update at all while state arrives (no local physics fighting
+  the network, but maybe no animation either).
+- **owners**: the port of player records 0-3, when the game's own pad
+  mapping is not the one VS uses.
+- **trace**: a file that gets, every frame of a match, each word of your
+  own player record that changed (`frame player offset was now float`).
+  Run once and turn on the spot, walk, jump and shoot; the offsets that
+  change with each tell us what to add to `fields` next.
+
+## How it works
+
+- `src/netplay_net.c`: the session. A star: the host accepts up to three
+  clients, gives them ports 1-3 and relays each one's messages to the
+  others. Its own thread; latest-wins tables for pads and states.
+- `src/netplay_proto.c`: the wire format (length, type, payload),
+  field lists and the state blob.
+- `src/netplay_pad.c`: from `cat_pad_get_state`, last. This machine's pad
+  goes to its own port and to the others; every other port reads its
+  owner's pad, so every title sees the same players on the same ports.
+- `src/netplay_mod.c`: in a VS match, packs its own player's fields once a
+  frame and writes the others' after `ent_player_update` (`0x176150`).
+
+## Next milestones
+
+1. Facing and animation fields (from the trace), so remote players look
+   right.
+2. Shots as events: "player 2 fired weapon W from here", spawned on every
+   machine.
+3. Hits decided by one machine (the shooter's or the victim's), health
+   sent by its owner.
+4. The host owns items, crystals, held time controls, the timer and
+   scores; clients send "I picked up item #12" and the host answers.
+5. Time controls (PAUSE, SLOW, REW, REC) as host events applied on every
+   machine.
+6. Each machine shows only its own player, full screen.
+7. UDP for match traffic, so one lost packet does not stall the rest.

@@ -250,7 +250,7 @@ frames = "analysis/golden/frames"
 audio = "analysis/golden/audio.json"
 # The game's own enhancement keys at their stock values (docs/env.md): a
 # golden run showing another value is not a stock run.
-enhance_stock = { "camera.free" = "off", "fps.mode" = "lock30", "fx.glow" = "on", "fx.glow_intensity" = "1", "mods.glow.enable" = "on", "mods.lod.enable" = "off", "mods.debug_menu.enable" = "off", "mods.entities.enable" = "off", "mods.crystals.enable" = "off", "mods.shop.enable" = "off", "mods.walls.enable" = "off", "mods.collision.enable" = "off", "mods.fdm.enable" = "off", "mods.speed.enable" = "off", "mods.stage_edit.enable" = "off", "present.profile" = "none" }
+enhance_stock = { "camera.free" = "off", "fps.mode" = "lock30", "fx.glow" = "on", "fx.glow_intensity" = "1", "mods.glow.enable" = "on", "mods.lod.enable" = "off", "mods.debug_menu.enable" = "off", "mods.entities.enable" = "off", "mods.crystals.enable" = "off", "mods.shop.enable" = "off", "mods.walls.enable" = "off", "mods.collision.enable" = "off", "mods.fdm.enable" = "off", "mods.speed.enable" = "off", "mods.stage_edit.enable" = "off", "mods.netplay.enable" = "on", "present.profile" = "none" }
 
 [package]
 app = "BLiNX2"

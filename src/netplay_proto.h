@@ -1,0 +1,135 @@
+/*
+ * netplay_proto.h - the online VS mode's wire format, apart from sockets and
+ * the guest so scripts/test_netplay.py can compile it alone.
+ *
+ * Model (milestone 1, client-authoritative movement): every machine runs
+ * the match. Each player owns their own character: their machine sends
+ * that character's state (chosen byte ranges of its 0x30C-byte player
+ * record at 0xCD2440 + i * 0x30C) once a frame, and every other machine
+ * writes those bytes over its copy of that player after the game's own
+ * update of it (netplay_mod.c). Pads travel too, but only to drive the
+ * menus (character and stage select) and, optionally, a remote
+ * character's animation.
+ *
+ * Topology: a star. The host is port 0 and listens; up to three clients
+ * connect over TCP and get ports 1..3. The host relays every client's
+ * PAD and STATE to the other clients.
+ *
+ * A message on the stream: u16 length (of what follows), u8 type, payload.
+ * Little-endian throughout.
+ */
+#ifndef CAT_NETPLAY_PROTO_H
+#define CAT_NETPLAY_PROTO_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#define NP_MAGIC        0x4E325842u     /* "BX2N" */
+#define NP_VERSION      1u
+#define NP_PORTS        4
+#define NP_PAD_BYTES    18              /* the title's XINPUT_GAMEPAD packing */
+#define NP_NAME         16
+#define NP_RECORD       0x30Cu          /* a player record */
+#define NP_MAX_FIELDS   32
+#define NP_MAX_MSG      2048            /* a whole record fits, with room */
+#define NP_DEFAULT_PORT 27015
+
+enum np_type {
+    NP_HELLO   = 1,     /* C->H: magic u32, version u16, name[16] */
+    NP_WELCOME = 2,     /* H->C: your port u8, version u16 */
+    NP_ROSTER  = 3,     /* H->C: mask u8, names[4][16] */
+    NP_PAD     = 4,     /* any: port u8, pad[18] */
+    NP_STATE   = 5,     /* any: port u8, seq u32, blob (np_state_pack) */
+    NP_REFUSE  = 6,     /* H->C: reason u8 (NP_REFUSE_*), then the host closes */
+    NP_BYE     = 7      /* any: nothing */
+};
+
+enum { NP_REFUSE_FULL = 1, NP_REFUSE_VERSION = 2, NP_REFUSE_MAGIC = 3 };
+
+/* One byte range of the player record. */
+struct np_field {
+    uint16_t off, len;
+};
+
+/* "0x34+4,0xEC+24,0x130-0x144": ranges as off+len or lo-hi (hi exclusive),
+ * decimal or 0x hex. Each must lie inside the record and be non-empty.
+ * Returns the count (at most max), or -1 on a bad list (nothing kept). */
+int np_fields_parse(const char *text, struct np_field *out, int max);
+
+/* The bytes a field list covers. */
+size_t np_fields_bytes(const struct np_field *f, int n);
+
+/* A state blob from a record: u8 count, then per field off u16, len u16 and
+ * the bytes. Returns the blob's size, 0 when it does not fit in cap. */
+size_t np_state_pack(const uint8_t *record, const struct np_field *f, int n,
+                     uint8_t *out, size_t cap);
+
+/* Writes a blob's fields into a record of rec_size bytes. Every field is
+ * checked before any byte is written: returns the fields written, or -1
+ * (nothing written) on a malformed blob or a field outside the record. */
+int np_state_apply(const uint8_t *blob, size_t n, uint8_t *record, size_t rec_size);
+
+/* A message into out (type, payload): returns the bytes, 0 when it does
+ * not fit or the payload is over NP_MAX_MSG. */
+size_t np_msg(uint8_t type, const void *payload, size_t n, uint8_t *out, size_t cap);
+
+/* The stream's reassembly: feed bytes, take whole messages out. */
+struct np_reader {
+    uint8_t buf[NP_MAX_MSG + 3];
+    size_t have;
+    int bad;                    /* a length past NP_MAX_MSG: drop the link */
+};
+
+/* Takes up to n bytes from data; returns how many it took (it stops at a
+ * whole message, so call np_reader_next, then feed the rest). */
+size_t np_reader_feed(struct np_reader *r, const uint8_t *data, size_t n);
+
+/* 1 with *type, *payload and *len set when a whole message is buffered
+ * (valid until the next feed or next call); 0 when not yet. */
+int np_reader_next(struct np_reader *r, uint8_t *type, const uint8_t **payload, size_t *len);
+
+static inline void np_put16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static inline void np_put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+static inline uint16_t np_get16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+static inline uint32_t np_get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* ── which machine owns which character ── */
+
+/* The port that drives player record i, as the game's walk finds its pad
+ * (speed_live_pad, 0x176421): pad_menu_index[(id / 4) % 4], id being the
+ * record's signed byte at +0, truncating as the walk's cdq/sar do. -1 when
+ * that gives no port. */
+static inline int np_player_port(int8_t id, const uint32_t index[4])
+{
+    int i = id / 4 % 4;
+
+    if (i < 0 || index[i] >= NP_PORTS)
+        return -1;
+    return (int)index[i];
+}
+
+/* "0,1,2,3": the port of player records 0..3 by hand, for when the
+ * game's own mapping above is not the one VS uses. Returns the count read
+ * (1..4; the rest are -1), 0 when empty, -1 on a bad list. */
+int np_owners_parse(const char *text, int out[NP_PORTS]);
+
+/* The player record a hooked call is about: the first of the candidates
+ * that is a record's start (base + k * NP_RECORD, k < NP_PORTS). Returns k,
+ * or -1. */
+static inline int np_record_index(uint32_t base, const uint32_t *cand, int n)
+{
+    for (int i = 0; i < n; i++) {
+        uint32_t v = cand[i];
+        if (v >= base && v < base + NP_PORTS * NP_RECORD && (v - base) % NP_RECORD == 0)
+            return (int)((v - base) / NP_RECORD);
+    }
+    return -1;
+}
+
+#endif
