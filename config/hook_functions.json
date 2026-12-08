@@ -454,7 +454,7 @@
    "va": "0x0028F250",
    "name": "sub_0028F250",
    "signature": "",
-   "ret_pop": 0,
+   "ret_pop": 4,
    "x87": false,
    "x87_from": "override"
   },
@@ -526,7 +526,7 @@
    "va": "0x00286D60",
    "name": "sub_00286D60",
    "signature": "",
-   "ret_pop": 0,
+   "ret_pop": 12,
    "x87": false,
    "x87_from": "override"
   },
@@ -535,7 +535,7 @@
    "va": "0x00292C30",
    "name": "sub_00292C30",
    "signature": "",
-   "ret_pop": 0,
+   "ret_pop": 4,
    "x87": false,
    "x87_from": "override"
   },
