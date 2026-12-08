@@ -39,6 +39,7 @@
     X(BUILD_XBE,         CONFIG, "RECOMP_BUILD_XBE",         NULL, "the XBE a packaged build was made from (sha256 and verdict), printed at boot") \
     X(INPUT_SCRIPT,      CONFIG, "RECOMP_INPUT_SCRIPT",      NULL, "scripted pad: @preset, file or inline script") \
     X(INPUT_STRICT,      CONFIG, "RECOMP_INPUT_STRICT",      NULL, "1: a bad input script ends the run") \
+    X(PAD_FOCUS,         CONFIG, "RECOMP_PAD_FOCUS",         NULL, "0/1: host gamepads only while the game window has the focus (default 1, Windows)") \
     X(HOST_PAD,          CONFIG, "RECOMP_HOST_PAD",          NULL, "0/1: host gamepads in or out") \
     X(FPS_MODE,          CONFIG, "RECOMP_FPS_MODE",          NULL, "enhancements: fps.mode, lock30 only (lock60 and free are not available)") \
     X(GLOW,              CONFIG, "RECOMP_GLOW",              NULL, "enhancements: fx.glow, on|off (the glow mod: the mode-3 glow pass)") \

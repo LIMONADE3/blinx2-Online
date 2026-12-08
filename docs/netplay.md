@@ -42,6 +42,15 @@ host forwards that port on their router to their PC, and the others join
 the host's public address. Without port forwarding, a virtual LAN
 (Tailscale, ZeroTier) works: join the host's address on it.
 
+**Two copies on one PC** (to try it alone): host in one, join
+`127.0.0.1` in the other. Give the second copy its own data folder so the
+two do not share saves and logs: start it from a `.cmd` file with
+`set BLINX2_DATA_DIR=%LOCALAPPDATA%\BLiNX2-second` before
+`start "" "%LOCALAPPDATA%\Programs\BLiNX2\BLiNX2.exe"` (copy your
+`BLiNX2` folder to `BLiNX2-second` first). The controller and the
+keyboard drive only the window in front (`RECOMP_PAD_FOCUS`), so click a
+window to play in it.
+
 Saved hosts go in your settings file, under `[mods]`:
 
 ```toml

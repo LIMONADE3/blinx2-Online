@@ -1507,6 +1507,54 @@ static void watch_activity(double t)
     fflush(stderr);
 }
 
+/* RECOMP_PAD_FOCUS: 1 (the default) reads the host pads only while this
+ * game's window is in front; 0 reads them whatever has the focus, as
+ * before. Windows (Proton too) asks whose window the foreground is; the
+ * other hosts always read them. Checked at most every 100 ms. */
+#ifdef _WIN32
+static int g_pad_focus = -1;
+#endif
+
+static int pad_window_focused(void)
+{
+#ifdef _WIN32
+    static double checked_at = -1.0;
+    static int focused = 1;
+    double t;
+
+    if (g_pad_focus < 0) {
+        const char *v = recomp_env(RENV_PAD_FOCUS);
+        g_pad_focus = !(v && *v == '0');
+        fprintf(stderr, "[INPUT] pads %s\n",
+                g_pad_focus ? "only while the window has the focus (RECOMP_PAD_FOCUS=0 reads them always)"
+                            : "read whatever window has the focus");
+        fflush(stderr);
+    }
+    if (!g_pad_focus)
+        return 1;
+    t = now_s();
+    if (checked_at < 0.0 || t - checked_at >= 0.1 || t < checked_at) {
+        HWND w = GetForegroundWindow();
+        DWORD pid = 0;
+        int now;
+
+        if (w)
+            GetWindowThreadProcessId(w, &pid);
+        now = w && pid == GetCurrentProcessId();
+        if (now != focused) {
+            fprintf(stderr, "[INPUT] window %s: host pads %s\n", now ? "focused" : "in the background",
+                    now ? "read" : "released");
+            fflush(stderr);
+        }
+        focused = now;
+        checked_at = t;
+    }
+    return focused;
+#else
+    return 1;
+#endif
+}
+
 int cat_pad_get_state(uint32_t port, uint8_t out[18], uint32_t *packet)
 {
     XBOX_GAMEPAD g;
@@ -1557,16 +1605,24 @@ int cat_pad_get_state(uint32_t port, uint8_t out[18], uint32_t *packet)
         XBOX_INPUT_STATE hs, kb;
         int have = 0;
         if (slot >= 0) {
+            int away;
             g_probe_t[slot] = now_s();
             have = xbox_InputGetPadState((DWORD)slot, &hs) == 0;
+            /* RECOMP_PAD_FOCUS (on by default): with another window in
+             * front, the pad stays plugged in but reads released, to the
+             * game and to the host actions alike, as the keyboard does. */
+            away = have && !pad_window_focused();
+            if (away)
+                memset(&hs.Gamepad, 0, sizeof hs.Gamepad);
 #ifdef CAT_HAVE_PAD_FILTER
             if (have) {
                 host.pad = hs;
-                host.extra = xbox_InputHostExtra((DWORD)slot);
+                host.extra = away ? 0 : xbox_InputHostExtra((DWORD)slot);
 #ifdef XBOX_HOST_PAD_RAW
                 /* The host actions bind host sources (gamepad-input-ux D6),
                  * so they read the pad before [input.pad] maps it. */
-                xbox_InputHostRaw((DWORD)slot, &host.raw);
+                if (!away)
+                    xbox_InputHostRaw((DWORD)slot, &host.raw);
 #endif
                 host.connected = 1;
             }
