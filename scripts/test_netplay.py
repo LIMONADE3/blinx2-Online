@@ -442,6 +442,12 @@ def test_glue():
     assert body.index("netplay_pad(port") < body.index("g_packet[port]++")
     assert "netplay_pad_mask(connected_mask_now())" in pad
 
+    # the own view goes back before the stage setup's own body
+    manual = _read("src", "recomp_manual.c")
+    setup = manual[manual.index("void sub_000606F0(void)"):]
+    setup = setup[: setup.index("\n}\n")]
+    assert setup.index("netplay_stage_setup();") < setup.index("sub_000606F0_gen")
+
     cmake = _read("CMakeLists.txt")
     for s in ("netplay_proto.c", "netplay_net.c", "netplay_pad.c", "netplay_mod.c"):
         assert f"src/{s}" in cmake, s
@@ -455,7 +461,7 @@ def test_keys_documented():
         assert f'"{k}"' in env, k
         assert f"| `{k}` | `{k}`" in doc, k
     for k in ("netplay.enable", "netplay.session", "netplay.fields", "netplay.match_input",
-              "netplay.owners"):
+              "netplay.owners", "netplay.view"):
         assert f'mods."{k}"' in doc, k
     assert '"mods.netplay.enable" = "on"' in _read("game.toml")
     assert os.path.exists(os.path.join(ROOT, "docs", "netplay.md"))

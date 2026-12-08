@@ -31,6 +31,7 @@
 #include "free_camera.h"  /* camera.free: the view builders, pad poll and freeze below */
 #include "collision_mod.h"  /* the collision overlay: the view builders below */
 #include "ent_api.h"      /* entities: the sub_000606F0 wrapper below */
+#include "netplay_mod.h"  /* Online VS: the own view put back before a stage setup */
 #include "stage_edit.h"   /* stage_edit: the same wrapper */
 #include "ent_api_logic.h"  /* ENTL_SETUP_STAGE_START, ENTL_CONTIG_* */
 #include "nv2a_backend_common.h"  /* nv2a_host_opts: display.aspect, the sub_0003B180 wrapper */
@@ -1024,6 +1025,7 @@ void sub_000606F0(void)
     int stage_start = MEM32(g_esp) == ENTL_SETUP_STAGE_START;
 
     free_cam_stage_start();
+    netplay_stage_setup();
     ent_api_area_setup(0, stage_start);
     stage_edit_area_setup(0, stage_start);
     RECOMP_ABI_CALL(0x000606F0u, sub_000606F0_gen);

@@ -14,6 +14,18 @@
  *     it writes that player's last received fields over the record. With
  *     mods."netplay.remote" = skip, the update of a remote player does not
  *     run at all while fresh state arrives.
+ *   - Own view: from the first frame of a VS match, the camera set holds
+ *     one view, this machine's player's, full screen (mods."netplay.view"
+ *     = own, the default). The lobby and menus keep the 4-way split.
+ *     The game keeps its cameras at cam_views 0x4B2718 (+0 the array of
+ *     0x140-byte cam_state, +8 the count) and a view count at 0xAF0EE0
+ *     (1 in single player, the player count in split screen, both set by
+ *     the stage setup sub_000606F0). This mod copies the camera that
+ *     follows its own player (cam_state +0x78 is the followed object) into
+ *     entry 0 and sets both counts to 1, so the render builds and draws
+ *     one view and lookups of any camera index past the count get entry 0
+ *     (sub_0002E060). Entry 0 and the counts go back when the match ends,
+ *     and before every stage setup (netplay_stage_setup).
  *   - mods."netplay.trace" = <file>: the own player's record words that
  *     changed, a line each per frame, to find which offsets hold the
  *     facing, the animation and the weapon (the next fields to send).
@@ -49,18 +61,24 @@
 #define VA_TEAM_MODE     0x00B21CB4u    /* stage_team_mode: 3 in VS */
 #define VA_N_PLAYERS     0x00B22E3Cu    /* players in the session */
 #define VA_PAD_INDEX     0x00AE7A10u    /* pad_menu_index: a pad slot per player */
+#define VA_CAM_VIEWS     0x004B2718u    /* +0 cam_state array, +4 current, +8 count */
+#define VA_VIEW_COUNT    0x00AF0EE0u    /* views drawn: 1, or the players in split screen */
+#define CAM_STATE        0x140u
+#define CAM_TARGET       0x78u          /* cam_state: the followed object */
 #define TEAM_MODE_VS     3u
 
 #define DEFAULT_FIELDS "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4"
 #define STALE_FRAMES   30               /* no new state for this long: let go */
 
-enum { SET_ENABLE, SET_MATCH_INPUT, SET_REMOTE, SET_N };
+enum { SET_ENABLE, SET_MATCH_INPUT, SET_REMOTE, SET_VIEW, SET_N };
 enum { MI_NONE, MI_RELAY };
 enum { RM_OVERWRITE, RM_SKIP };
+enum { VIEW_OWN, VIEW_SPLIT };
 
 static const char *const k_offon[] = { "off", "on", NULL };
 static const char *const k_match_input[] = { "none", "relay", NULL };
 static const char *const k_remote[] = { "overwrite", "skip", NULL };
+static const char *const k_view[] = { "own", "split", NULL };
 
 static const struct xbox_mod_setting k_set[SET_N] = {
     [SET_ENABLE] = { "enable", NULL, NULL, NULL, "Online VS",
@@ -76,6 +94,10 @@ static const struct xbox_mod_setting k_set[SET_N] = {
       "overwrite: the game updates every player, then the received state is written"
       " over the others. skip: the game does not update the others at all.",
       NULL, XBOX_SET_ENUM, ENHANCE_LIVE, 0, RM_OVERWRITE, 0, 0, 0, k_remote },
+    [SET_VIEW] = { "view", NULL, NULL, NULL, "Match view",
+      "own: in a match this machine draws only its own player's view, full screen;"
+      " the other views are not drawn. split: the 4-way split, as on one console.",
+      NULL, XBOX_SET_ENUM, ENHANCE_LIVE, 0, VIEW_OWN, 0, 0, 0, k_view },
 };
 
 static const struct xbox_mod_desc k_desc = {
@@ -105,6 +127,14 @@ static uint8_t s_trace_prev[NP_RECORD];
 static int s_trace_have;
 static char s_shown[256];
 static uint32_t s_last_team_mode = 0xFFFFFFFFu, s_last_n = 0xFFFFFFFFu;
+
+/* The own view: what the collapse changed, to put back. */
+static int s_view_on;
+static uint32_t s_view_array;           /* cam_views +0 when collapsed */
+static uint32_t s_view_count0, s_view_n0;
+static uint8_t s_view_entry0[CAM_STATE];
+static int s_view_rewritten;
+static int s_view_tried;                /* this match: one collapse attempt */
 
 static inline uint32_t rd32(uint32_t va) { return XBOX_MOD_MEM32(s_api, va); }
 static inline uint8_t *at(uint32_t va) { return (uint8_t *)(s_api->mem + va); }
@@ -243,6 +273,104 @@ static void trace_own(int k)
     s_trace_have = 1;
 }
 
+/* ── the own view ─────────────────────────────────────────────────────── */
+
+/* Puts back entry 0 and both counts, if this mod changed them and the set
+ * is still the one it changed. */
+static void view_restore(const char *why)
+{
+    if (!s_view_on)
+        return;
+    s_view_on = 0;
+    if (rd32(VA_CAM_VIEWS) != s_view_array || !s_view_array) {
+        s_api->log(&s_mod, "own view: the camera set moved (%s); left as the game made it", why);
+        return;
+    }
+    memcpy(at(s_view_array), s_view_entry0, CAM_STATE);
+    XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = s_view_count0;
+    XBOX_MOD_MEM32(s_api, VA_VIEW_COUNT) = s_view_n0;
+    s_api->log(&s_mod, "own view off (%s): %u views again", why, s_view_n0);
+}
+
+static void trace_views(uint32_t arr, uint32_t count)
+{
+    if (!s_trace)
+        return;
+    for (uint32_t i = 0; i < count && i < NP_PORTS; i++) {
+        const uint8_t *e = at(arr + i * CAM_STATE);
+        fprintf(s_trace, "# view %u at 0x%08X:", i, arr + i * CAM_STATE);
+        for (uint32_t off = 0; off < CAM_STATE; off += 4) {
+            uint32_t w;
+            memcpy(&w, e + off, 4);
+            fprintf(s_trace, "%s%08X", off % 32 ? " " : (off ? "\n#   " : " "), w);
+        }
+        fprintf(s_trace, "\n");
+    }
+}
+
+/* Collapses the set to the view that follows record k: copies it into
+ * entry 0 and sets both counts to 1. */
+static void view_collapse(int k)
+{
+    uint32_t arr = rd32(VA_CAM_VIEWS), count = rd32(VA_CAM_VIEWS + 8u);
+    uint32_t n = rd32(VA_VIEW_COUNT), rec = VA_PLAYERS + (uint32_t)k * NP_RECORD;
+    int m = -1;
+
+    if (!arr || count < 2 || count > NP_PORTS) {
+        s_api->log(&s_mod, "own view: %u cameras at 0x%08X, nothing to collapse", count, arr);
+        return;
+    }
+    trace_views(arr, count);
+    for (uint32_t i = 0; i < count; i++)
+        if (rd32(arr + i * CAM_STATE + CAM_TARGET) == rec) {
+            m = (int)i;
+            break;
+        }
+    if (m < 0) {
+        m = k < (int)count ? k : 0;
+        s_api->log(&s_mod, "own view: no camera follows record %d (0x%08X); using view %d", k, rec, m);
+    }
+    memcpy(s_view_entry0, at(arr), CAM_STATE);
+    s_view_array = arr;
+    s_view_count0 = count;
+    s_view_n0 = n;
+    if (m != 0)
+        memcpy(at(arr), at(arr + (uint32_t)m * CAM_STATE), CAM_STATE);
+    XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = 1;
+    XBOX_MOD_MEM32(s_api, VA_VIEW_COUNT) = 1;
+    s_view_on = 1;
+    s_view_rewritten = 0;
+    s_api->log(&s_mod, "own view on: view %d of %u (view count was %u) for record %d", m, count, n, k);
+}
+
+/* Every frame of a match: the counts stay 1 (the game may write them). */
+static void view_hold(void)
+{
+    if (!s_view_on)
+        return;
+    if (rd32(VA_CAM_VIEWS) != s_view_array) {
+        s_view_on = 0;
+        s_view_tried = 0;
+        s_api->log(&s_mod, "own view: the game rebuilt its cameras; collapsing again");
+        return;
+    }
+    if (rd32(VA_CAM_VIEWS + 8u) != 1 || rd32(VA_VIEW_COUNT) != 1) {
+        if (!s_view_rewritten++)
+            s_api->log(&s_mod, "own view: the game set the counts back (%u, %u); holding 1",
+                       rd32(VA_CAM_VIEWS + 8u), rd32(VA_VIEW_COUNT));
+        XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = 1;
+        XBOX_MOD_MEM32(s_api, VA_VIEW_COUNT) = 1;
+    }
+}
+
+void netplay_stage_setup(void)
+{
+    if (s_api && s_started) {
+        view_restore("stage setup");
+        s_view_tried = 0;
+    }
+}
+
 static void card(void)
 {
     char text[sizeof s_shown], nm[NP_NAME];
@@ -302,9 +430,26 @@ static void on_frame(void *user)
     if (match != s_in_match) {
         s_in_match = match;
         s_trace_have = 0;
+        s_view_tried = 0;
         s_api->log(&s_mod, "%s", match ? "VS match: syncing players" : "out of a match");
         if (match)
             log_players();
+        else
+            view_restore("out of the match");
+    }
+    if (s_in_match && s_api->setting(&k_desc, SET_VIEW) == VIEW_OWN) {
+        if (!s_view_on && !s_view_tried) {
+            for (int k = 0; k < n_players(); k++)
+                if (record_port(k) == my) {
+                    s_view_tried = 1;   /* the own record found: one try */
+                    view_collapse(k);
+                    break;
+                }
+        }
+        view_hold();
+    } else if (s_view_on) {
+        view_restore("view set to split");
+        s_view_tried = 0;
     }
     netplay_pad_set_match(s_in_match, s_api->setting(&k_desc, SET_MATCH_INPUT) == MI_RELAY);
 
@@ -426,6 +571,10 @@ const void *netplay_mod(void)
 const void *netplay_mod(void)
 {
     return NULL;
+}
+
+void netplay_stage_setup(void)
+{
 }
 
 #endif

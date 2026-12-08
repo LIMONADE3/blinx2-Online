@@ -38,8 +38,11 @@ Then:
 3. Go to VS from the title. Every machine sees every player's presses in
    the menus, so pick characters and the stage together, as on one
    console.
-4. In the match, each machine sends its own character's position and
+4. When the match starts, each screen switches from the 4-way split to
+   its own player's view, full screen. The other players' views are not
+   drawn at all. Each machine sends its own character's position and
    motion every frame, and draws the others where their machines say.
+   After the match, the menus are split again.
 
 ## What to send back after a test
 
@@ -48,6 +51,10 @@ The game's log from the `logs` folder (on Windows `%LOCALAPPDATA%\BLiNX2\logs`; 
 - `[NETPLAY] ...`: joins, leaves, refusals.
 - `[MOD netplay] team mode N, players N`: what the game reports when the
   mode changes. VS should read team mode 3.
+- `[MOD netplay] own view on: view N of M ...`: the match switched to
+  this machine's view. `no camera follows record ...` or `the game set
+  the counts back` mean the switch needs work; `"netplay.view" = "split"`
+  turns it off meanwhile.
 - `[MOD netplay] VS match: syncing players` then
   `players 0:id=..,port=.. 1:...`: which player record each machine
   thinks belongs to which port. Each machine's own port must own its own
@@ -69,6 +76,7 @@ In your settings file, under `[mods]` (quote the keys):
 "netplay.fields" = "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4"
 "netplay.match_input" = "none"        # or "relay"
 "netplay.remote" = "overwrite"        # or "skip"
+"netplay.view" = "own"                # or "split"
 "netplay.owners" = ""                 # e.g. "0,1,2,3"
 "netplay.trace" = ""                  # e.g. "netplay-trace.tsv"
 ```
@@ -88,6 +96,9 @@ In your settings file, under `[mods]` (quote the keys):
   writes the received state over them. `skip` does not run the other
   players' update at all while state arrives (no local physics fighting
   the network, but maybe no animation either).
+- **view**: `own` draws only this machine's player in a match, full
+  screen (the default); `split` keeps the console's split screen. Live:
+  it can change mid-match from the in-game menu's Mods page.
 - **owners**: the port of player records 0-3, when the game's own pad
   mapping is not the one VS uses.
 - **trace**: a file that gets, every frame of a match, each word of your
@@ -107,6 +118,11 @@ In your settings file, under `[mods]` (quote the keys):
   owner's pad, so every title sees the same players on the same ports.
 - `src/netplay_mod.c`: in a VS match, packs its own player's fields once a
   frame and writes the others' after `ent_player_update` (`0x176150`).
+  For the own view it copies the camera that follows its own player
+  (`cam_state +0x78`) into the first slot of the camera set `0x4B2718`
+  and sets the set's count (`+8`) and the view count `0xAF0EE0` to 1,
+  as a single-player stage has them; both go back after the match and
+  before each stage setup (`sub_000606F0`).
 
 ## Next milestones
 
@@ -120,5 +136,4 @@ In your settings file, under `[mods]` (quote the keys):
    scores; clients send "I picked up item #12" and the host answers.
 5. Time controls (PAUSE, SLOW, REW, REC) as host events applied on every
    machine.
-6. Each machine shows only its own player, full screen.
-7. UDP for match traffic, so one lost packet does not stall the rest.
+6. UDP for match traffic, so one lost packet does not stall the rest.
