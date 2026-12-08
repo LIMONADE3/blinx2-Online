@@ -318,6 +318,31 @@ static void rng_frame(int my)
     s_rng_on = on;
 }
 
+/* The own view and the other players' updates: ent_player_update fetches
+ * its player's camera by player index (sub_0002E060, 0x176150's direct
+ * call), and with the camera count at 1 every index past 0 lands on entry
+ * 0, this machine's camera: player 1's update then steered player 2's
+ * view. While another player's update runs, the count is the game's own
+ * again, so its lookup lands on its own (unused) entry. */
+static int s_count_lent;
+
+static void camera_count_lend(int k)
+{
+    if (!s_view_on || k < 0 || k == s_remap_to || rd32(VA_CAM_VIEWS) != s_view_array)
+        return;
+    XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = s_view_count0;
+    s_count_lent = 1;
+}
+
+static void camera_count_back(void)
+{
+    if (!s_count_lent)
+        return;
+    s_count_lent = 0;
+    if (s_view_on && rd32(VA_CAM_VIEWS) == s_view_array)
+        XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = 1;
+}
+
 static void update_pre(struct xbox_mod_call *c, void *user)
 {
     uint8_t blob[NP_MAX_MSG];
@@ -326,9 +351,10 @@ static void update_pre(struct xbox_mod_call *c, void *user)
 
     (void)user;
     s_updates_frame = s_frame;
+    k = hooked_record(c);
+    camera_count_lend(k);
     if (!s_in_match || s_api->setting(&k_desc, SET_REMOTE) != RM_SKIP)
         return;
-    k = hooked_record(c);
     port = remote_port_of(k);
     if (port < 0 || !fresh(port, blob, sizeof blob, &n))
         return;
@@ -345,6 +371,7 @@ static void update_post(struct xbox_mod_call *c, void *user)
     int k, port;
 
     (void)user;
+    camera_count_back();
     if (!s_in_match || c->skip)
         return;
     k = hooked_record(c);
