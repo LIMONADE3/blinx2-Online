@@ -21,7 +21,9 @@
 typedef SOCKET np_sock;
 #  define NP_BAD_SOCK INVALID_SOCKET
 #  define np_close closesocket
-#  define np_would_block() (WSAGetLastError() == WSAEWOULDBLOCK)
+#  define np_errno() WSAGetLastError()
+#  define np_blocked(e) ((e) == WSAEWOULDBLOCK || (e) == WSAEINPROGRESS)
+#  define np_would_block() np_blocked(np_errno())
 #else
 #  include <arpa/inet.h>
 #  include <errno.h>
@@ -37,7 +39,9 @@ typedef SOCKET np_sock;
 typedef int np_sock;
 #  define NP_BAD_SOCK (-1)
 #  define np_close close
-#  define np_would_block() (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS)
+#  define np_errno() errno
+#  define np_blocked(e) ((e) == EAGAIN || (e) == EWOULDBLOCK || (e) == EINPROGRESS)
+#  define np_would_block() np_blocked(np_errno())
 #endif
 
 #include <stdarg.h>
@@ -120,6 +124,7 @@ static np_sock s_listen = NP_BAD_SOCK;
 static struct link s_links[MAX_LINKS];
 static int s_refused;           /* client: the host said no; stop retrying */
 static int s_go;                /* the host started: np_started */
+static int s_retry_after_loss;  /* client: the link dropped; wait before the next try */
 
 static void event_locked(const char *fmt, ...)
 {
@@ -353,6 +358,8 @@ static void close_link_locked(struct link *l, const char *why)
     l->out_n = 0;
     memset(&l->rd, 0, sizeof l->rd);
     if (s_cfg.role == NP_HOST) {
+        if (l->port <= 0)
+            event_locked("a connection closed before it joined: %s", why);
         if (l->port > 0) {
             port_name(l->port, nm, sizeof nm);
             event_locked("%s (player %d) left: %s", nm, l->port + 1, why);
@@ -361,6 +368,7 @@ static void close_link_locked(struct link *l, const char *why)
         }
     } else {
         event_locked("lost the host: %s", why);
+        s_retry_after_loss = 1;
         s_go = 0;
         s_my_port = -1;
         s_mask = 0;
@@ -497,14 +505,20 @@ static void read_link(struct link *l)
 {
     uint8_t buf[4096];
     int got = (int)recv(l->s, (char *)buf, sizeof buf, 0);
+    /* The error is read before anything else runs: taking the lock may
+     * change the thread's last error on Windows. */
+    int err = got < 0 ? np_errno() : 0;
 
+    if (got < 0 && np_blocked(err))
+        return;
     lock();
     if (got <= 0) {
-        if (got < 0 && np_would_block()) {
-            unlock();
-            return;
-        }
-        close_link_locked(l, got == 0 ? "connection closed" : "connection error");
+        char why[48];
+        if (got == 0)
+            snprintf(why, sizeof why, "connection closed");
+        else
+            snprintf(why, sizeof why, "connection error %d", err);
+        close_link_locked(l, why);
         unlock();
         return;
     }
@@ -542,18 +556,40 @@ static void flush_link(struct link *l)
     if (put > 0) {
         memmove(l->out, l->out + put, l->out_n - (size_t)put);
         l->out_n -= (size_t)put;
-    } else if (!np_would_block()) {
-        close_link_locked(l, "send failed");
+    } else {
+        int err = np_errno();
+        if (!np_blocked(err)) {
+            char why[48];
+            snprintf(why, sizeof why, "send failed, error %d", err);
+            close_link_locked(l, why);
+        }
     }
     unlock();
 }
 
 static void accept_one(void)
 {
-    np_sock c = accept(s_listen, NULL, NULL);
+    struct sockaddr_storage peer;
+    socklen_t plen = sizeof peer;
+    np_sock c = accept(s_listen, (struct sockaddr *)&peer, &plen);
+    char from[64] = "?";
 
-    if (c == NP_BAD_SOCK)
+    if (c == NP_BAD_SOCK) {
+        int err = np_errno();
+        if (!np_blocked(err)) {
+            lock();
+            event_locked("accept failed, error %d", err);
+            unlock();
+        }
         return;
+    }
+    if (peer.ss_family == AF_INET)
+        inet_ntop(AF_INET, &((struct sockaddr_in *)&peer)->sin_addr, from, sizeof from);
+    else if (peer.ss_family == AF_INET6)
+        inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&peer)->sin6_addr, from, sizeof from);
+    lock();
+    event_locked("a player is connecting from %s", from);
+    unlock();
     set_nonblock(c);
     set_nodelay(c);
     lock();
@@ -697,6 +733,10 @@ static void loop(void)
         if (s_cfg.role == NP_JOIN && s_links[0].s == NP_BAD_SOCK) {
             np_sock c;
 
+            if (s_retry_after_loss) {
+                s_retry_after_loss = 0;
+                retry_ms = 2000;
+            }
             if (s_refused || retry_ms > 0) {
                 sleep_ms(50);
                 retry_ms -= 50;
