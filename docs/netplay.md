@@ -112,7 +112,7 @@ In your settings file, under `[mods]` (quote the keys):
 
 - **prompt**: `off` leaves VS local without asking; F8 still opens the
   card.
-- **fields**: the byte ranges of a player record (`0xCD2440 + i * 0x30C`)
+- **fields**: the byte ranges of a player record (`0xCD2440 + i * 0xC30`)
   each machine sends for its own player: `off+len` or `lo-hi`. The default
   is the movement state (`+0x34`), position and previous position
   (`+0xEC`, `+0xF8`), velocity (`+0x130`, `+0x138`, `+0x140`) and run

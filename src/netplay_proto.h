@@ -4,8 +4,8 @@
  *
  * Model (milestone 1, client-authoritative movement): every machine runs
  * the match. Each player owns their own character: their machine sends
- * that character's state (chosen byte ranges of its 0x30C-byte player
- * record at 0xCD2440 + i * 0x30C) once a frame, and every other machine
+ * that character's state (chosen byte ranges of its 0xC30-byte player
+ * record at 0xCD2440 + i * 0xC30) once a frame, and every other machine
  * writes those bytes over its copy of that player after the game's own
  * update of it (netplay_mod.c). Pads travel too, but only to drive the
  * menus (character and stage select) and, optionally, a remote
@@ -29,7 +29,10 @@
 #define NP_PORTS        4
 #define NP_PAD_BYTES    18              /* the title's XINPUT_GAMEPAD packing */
 #define NP_NAME         16
-#define NP_RECORD       0x30Cu          /* a player record */
+/* A player record, and the stride between them: the stage setup steps its
+ * camera targets by 0xC30 from 0xCD2440 (0x618F4). The symbols' "0x30C"
+ * counts dwords; read as bytes it put "player 2" inside player 1. */
+#define NP_RECORD       0xC30u
 #define NP_MAX_FIELDS   32
 #define NP_MAX_MSG      2048            /* a whole record fits, with room */
 /* Not 27015: that is Steam's game-server port, and another program

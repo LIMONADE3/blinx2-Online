@@ -61,9 +61,10 @@ int main(void)
     CHECK(f[2].off == 0x130 && f[2].len == 0x14);
     CHECK(np_fields_bytes(f, 3) == 4 + 24 + 0x14);
     CHECK(np_fields_parse("", f, NP_MAX_FIELDS) == 0);
-    CHECK(np_fields_parse("0x300+12", f, NP_MAX_FIELDS) == 1);    /* ends at the record's end */
-    CHECK(np_fields_parse("0x300+13", f, NP_MAX_FIELDS) == -1);   /* past it */
-    CHECK(np_fields_parse("0x30C+1", f, NP_MAX_FIELDS) == -1);
+    CHECK(np_fields_parse("0xC20+16", f, NP_MAX_FIELDS) == 1);    /* ends at the record's end */
+    CHECK(np_fields_parse("0xC20+17", f, NP_MAX_FIELDS) == -1);   /* past it */
+    CHECK(np_fields_parse("0xC30+1", f, NP_MAX_FIELDS) == -1);
+    CHECK(np_fields_parse("0x300+13", f, NP_MAX_FIELDS) == 1);    /* the old 0x30C bound is gone */
     CHECK(np_fields_parse("4+0", f, NP_MAX_FIELDS) == -1);
     CHECK(np_fields_parse("8-8", f, NP_MAX_FIELDS) == -1);
     CHECK(np_fields_parse("8-4", f, NP_MAX_FIELDS) == -1);
@@ -96,7 +97,7 @@ int main(void)
         big[b] = 0;
         CHECK(np_state_apply(big, b + 1, dst, sizeof dst) == -1);
         /* the last field moved past the record: the first must not land */
-        np_put16(big + 1 + 4 + 4 + 4 + 24, 0x30A);
+        np_put16(big + 1 + 4 + 4 + 4 + 24, 0xC2E);
         CHECK(np_state_apply(big, b, dst, sizeof dst) == -1);
     }
     for (int i = 0; i < (int)NP_RECORD; i++)
@@ -175,6 +176,8 @@ int main(void)
     {
         const uint32_t base = 0xCD2440;
         uint32_t c1[3] = { 0x1234, base + 2 * NP_RECORD, 0 };
+        uint32_t c4[1] = { 0xCD3070 };               /* player 2, as the stage setup's camera has it */
+        CHECK(np_record_index(base, c4, 1) == 1);
         uint32_t c2[3] = { base + 1, base + 4 * NP_RECORD, base - NP_RECORD };
         uint32_t c3[2] = { base + 3 * NP_RECORD, base };
         CHECK(np_record_index(base, c1, 3) == 2);
