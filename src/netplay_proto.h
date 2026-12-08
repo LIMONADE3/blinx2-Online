@@ -32,7 +32,10 @@
 #define NP_RECORD       0x30Cu          /* a player record */
 #define NP_MAX_FIELDS   32
 #define NP_MAX_MSG      2048            /* a whole record fits, with room */
-#define NP_DEFAULT_PORT 27015
+/* Not 27015: that is Steam's game-server port, and another program
+ * listening there took the joins on Windows (where SO_REUSEADDR let both
+ * bind). 47250 is outside the ports games and Windows commonly use. */
+#define NP_DEFAULT_PORT 47250
 
 enum np_type {
     NP_HELLO   = 1,     /* C->H: magic u32, version u16, name[16] */

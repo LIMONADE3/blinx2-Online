@@ -400,20 +400,20 @@ int main(int argc, char **argv)
 }
 """
     cases = {
-        "": "1 0 - 27015",
-        "off": "1 0 - 27015",
-        "host": "1 1 - 27015",
+        "": "1 0 - 47250",
+        "off": "1 0 - 47250",
+        "host": "1 1 - 47250",
         "host:27100": "1 1 - 27100",
-        "host:0": "0 0 - 27015",
-        "host:99999": "0 0 - 27015",
-        "hostile": "0 0 - 27015",
-        "join:192.168.1.5": "1 2 192.168.1.5 27015",
+        "host:0": "0 0 - 47250",
+        "host:99999": "0 0 - 47250",
+        "hostile": "0 0 - 47250",
+        "join:192.168.1.5": "1 2 192.168.1.5 47250",
         "join:my.box:27016": "1 2 my.box 27016",
         "join:[::1]:27017": "1 2 ::1 27017",
-        "join:[fe80::1]": "1 2 fe80::1 27015",
-        "join:": "0 0 - 27015",
-        "join:a:b": "0 0 - 27015",
-        "join:[::1": "0 0 - 27015",
+        "join:[fe80::1]": "1 2 fe80::1 47250",
+        "join:": "0 0 - 47250",
+        "join:a:b": "0 0 - 47250",
+        "join:[::1": "0 0 - 47250",
     }
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "cfg")
@@ -447,6 +447,24 @@ def test_session_start_closes_the_lobby():
     assert "the host started the game" in client_out, client_out
     assert "refused: the game already started" in late_out, late_out
     assert "refused a player: the game already started" in host_out, host_out
+
+
+@need_cc
+@need_posix
+def test_a_taken_port_fails_the_host():
+    """A second host on a port another one holds does not start (and says
+    why), rather than sharing the port and losing the joins to it."""
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "session")
+        _compile(SESSION_DRIVER, ["netplay_proto.c", "netplay_net.c", "netplay_pad.c"], exe)
+        port = _free_port()
+        first = subprocess.Popen([exe, f"host:{port}", "A", "2", "0"], stdout=subprocess.PIPE, text=True)
+        time.sleep(0.3)
+        second = subprocess.run([exe, f"host:{port}", "B", "2", "0"], capture_output=True, text=True,
+                                timeout=30)
+        first.kill()
+        first.communicate(timeout=30)
+    assert "NOSTART" in second.stdout, second.stdout
 
 
 UI_DRIVER = r"""
@@ -486,7 +504,7 @@ int main(void)
 
     memset(&v, 0, sizeof v);
     v.my_port = -1;
-    v.tcp_port = 27015;
+    v.tcp_port = 47250;
 
     /* hosts from the setting */
     CHECK(npui_init(&u, " Sam = 203.0.113.5 , 192.168.1.20:27016,, Box=box.lan ") == 3);
@@ -515,7 +533,7 @@ int main(void)
     v.my_port = 0; v.ports = 1; v.connected = 1;
     strcpy(v.names[0], "Me");
     npui_text(&u, &v, t, sizeof t);
-    CHECK(strstr(t, "TCP port 27015") && strstr(t, "P1 You") && strstr(t, "Waiting for players"));
+    CHECK(strstr(t, "TCP port 47250") && strstr(t, "P1 You") && strstr(t, "Waiting for players"));
     text_ok(&u, &v);
     CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_NONE);     /* alone: no start */
     CHECK(npui_key(&u, NPUI_BACK, &v) == NPUI_C_CANCEL && u.screen == NPUI_ONLINE);

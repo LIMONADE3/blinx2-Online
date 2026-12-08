@@ -72,7 +72,7 @@
     X(CRYSTALS,          CONFIG, "RECOMP_CRYSTALS",          NULL, "enhancements: mods.crystals.enable, off|on (the BLiNX 1 crystals mod: BLiNX 1-style crystal sets in Sweepers stages)") \
     X(WALLS,             CONFIG, "RECOMP_WALLS",             NULL, "enhancements: mods.walls.enable, off|on (the player's sphere no longer slides through walls thinner than twice its radius)") \
     X(FDM,               CONFIG, "RECOMP_FDM",               NULL, "enhancements: mods.fdm.enable, off|on (Full Diagonal Movement: the walk's target speed follows the stick's full length, so a full diagonal runs 1.69 times a straight line, as in BLiNX 1)") \
-    X(NETPLAY,           CONFIG, "RECOMP_NETPLAY",           NULL, "enhancements: mods.netplay.session, host[:port] or join:<address>[:port] (Online VS: a TCP lobby for the VS mode, port 27015 by default; empty is off)") \
+    X(NETPLAY,           CONFIG, "RECOMP_NETPLAY",           NULL, "enhancements: mods.netplay.session, host[:port] or join:<address>[:port] (Online VS: a TCP lobby for the VS mode, port 47250 by default; empty is off)") \
     X(NETPLAY_NAME,      CONFIG, "RECOMP_NETPLAY_NAME",      NULL, "enhancements: mods.netplay.name, the name the other Online VS players see (up to 15 characters)") \
     X(SPEED_READOUT,     CONFIG, "RECOMP_SPEED_READOUT",     NULL, "enhancements: mods.speed.enable, off|on (Speed readout: a debug card with the player's run speed over a full straight push's, and its peak over the last second)") \
     X(COLLISION,         CONFIG, "RECOMP_COLLISION",         NULL, "enhancements: mods.collision.enable, off|on (the stage's collision triangles around the player, drawn in the game's view)") \

@@ -610,16 +610,32 @@ static void accept_one(void)
     np_close(c);
 }
 
+static void set_port_alone(np_sock s)
+{
+    int one = 1;
+
+#ifdef _WIN32
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
+#else
+    /* POSIX SO_REUSEADDR only lets a restarted host rebind past TIME_WAIT;
+     * it never shares a port a listener holds. */
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+#endif
+}
+
 static int open_listen(void)
 {
     struct sockaddr_in6 a6;
-    int one = 1, zero = 0;
+    int zero = 0;
     np_sock s = socket(AF_INET6, SOCK_STREAM, 0);
 
-    /* Dual-stack where there is IPv6, else IPv4 alone. */
+    /* Dual-stack where there is IPv6, else IPv4 alone. The port is this
+     * process's alone: on Windows SO_REUSEADDR would let the bind share a
+     * port another program holds (which then takes the joins), so there it
+     * is SO_EXCLUSIVEADDRUSE, and a taken port fails the host at once. */
     if (s != NP_BAD_SOCK) {
         setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof zero);
-        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+        set_port_alone(s);
         memset(&a6, 0, sizeof a6);
         a6.sin6_family = AF_INET6;
         a6.sin6_port = htons(s_cfg.port);
@@ -635,7 +651,7 @@ static int open_listen(void)
         return 0;
     {
         struct sockaddr_in a;
-        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
+        set_port_alone(s);
         memset(&a, 0, sizeof a);
         a.sin_family = AF_INET;
         a.sin_addr.s_addr = htonl(INADDR_ANY);
@@ -856,7 +872,7 @@ int np_config_parse(const char *text, struct np_config *cfg)
     }
     if (!strncmp(text, "join:", 5) && text[5]) {
         snprintf(buf, sizeof buf, "%s", text + 5);
-        /* host:port, but an IPv6 literal goes in brackets: [::1]:27015 */
+        /* host:port, but an IPv6 literal goes in brackets: [::1]:47250 */
         if (buf[0] == '[') {
             char *close = strchr(buf, ']');
             if (!close)
@@ -927,7 +943,8 @@ int np_start(const struct np_config *cfg)
     if (cfg->role == NP_HOST) {
         if (!open_listen()) {
             lock();
-            event_locked("cannot listen on TCP port %u (in use, or blocked)", s_cfg.port);
+            event_locked("cannot host on TCP port %u: another program uses it (or it is blocked);"
+                         " set another with netplay.port", s_cfg.port);
             unlock();
             return 0;
         }

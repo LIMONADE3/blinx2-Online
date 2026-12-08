@@ -40,7 +40,7 @@ One player hosts, the others join. Everyone needs the same build.
 choice outside a session, **Resume** or **Leave the online game** in one.
 It also opens it when choosing VS did not (see below).
 
-The host listens on **TCP port 27015** (`"netplay.port"` changes it for
+The host listens on **TCP port 47250** (`"netplay.port"` changes it for
 hosting and for addresses typed without a port). Over the internet the
 host forwards that port on their router to their PC, and the others join
 the host's public address. Without port forwarding, a virtual LAN
@@ -99,7 +99,7 @@ In your settings file, under `[mods]` (quote the keys):
 [mods]
 "netplay.prompt" = "on"               # ask Local or Online when VS is chosen
 "netplay.hosts" = ""                  # "Name=address, address:port, ..."
-"netplay.port" = 27015
+"netplay.port" = 47250
 "netplay.name" = "Sam"
 "netplay.session" = ""                # "host" or "join:<address>": no menu; RECOMP_NETPLAY wins
 "netplay.fields" = "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4"
