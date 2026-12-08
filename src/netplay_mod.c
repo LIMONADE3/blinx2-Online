@@ -319,28 +319,35 @@ static void rng_frame(int my)
 }
 
 /* The own view and the other players' updates: ent_player_update fetches
- * its player's camera by player index (sub_0002E060, 0x176150's direct
- * call), and with the camera count at 1 every index past 0 lands on entry
- * 0, this machine's camera: player 1's update then steered player 2's
- * view. While another player's update runs, the count is the game's own
- * again, so its lookup lands on its own (unused) entry. */
-static int s_count_lent;
+ * its player's camera by player index through the camera lookup
+ * (sub_0002E060, ECX = the set, EAX = the index), which returns entry 0 for
+ * an index past the count. With the count at 1, player 1's update on player
+ * 2's machine got entry 0, player 2's own camera, and steered it every
+ * frame. While another player's update runs, the lookup answers as the
+ * game's own count would (that player's own, undrawn, entry); nothing in
+ * memory changes. (Lending the count itself brought the split back: a
+ * dozen functions under the update read the count.) */
+#define VA_CAM_LOOKUP 0x0002E060u
 
-static void camera_count_lend(int k)
-{
-    if (!s_view_on || k < 0 || k == s_remap_to || rd32(VA_CAM_VIEWS) != s_view_array)
-        return;
-    XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = s_view_count0;
-    s_count_lent = 1;
-}
+static int s_lookup_k = -1;             /* another player's update runs: its record */
 
-static void camera_count_back(void)
+static void cam_lookup_pre(struct xbox_mod_call *c, void *user)
 {
-    if (!s_count_lent)
+    uint32_t base;
+    int32_t i;
+
+    (void)user;
+    if (s_lookup_k < 0 || !s_view_on || c->ecx != VA_CAM_VIEWS || s_api->version < 12)
         return;
-    s_count_lent = 0;
-    if (s_view_on && rd32(VA_CAM_VIEWS) == s_view_array)
-        XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = 1;
+    base = rd32(VA_CAM_VIEWS);
+    if (base != s_view_array)
+        return;
+    i = (int32_t)c->in_eax;
+    if (!((int32_t)s_view_count0 >= i + 1) || i < 0)
+        i = 0;
+    c->eax = base + (uint32_t)i * CAM_STATE;
+    c->edx_ret = base;
+    c->skip = 1;
 }
 
 static void update_pre(struct xbox_mod_call *c, void *user)
@@ -352,7 +359,7 @@ static void update_pre(struct xbox_mod_call *c, void *user)
     (void)user;
     s_updates_frame = s_frame;
     k = hooked_record(c);
-    camera_count_lend(k);
+    s_lookup_k = s_view_on && k >= 0 && k != s_remap_to ? k : -1;
     if (!s_in_match || s_api->setting(&k_desc, SET_REMOTE) != RM_SKIP)
         return;
     port = remote_port_of(k);
@@ -371,7 +378,7 @@ static void update_post(struct xbox_mod_call *c, void *user)
     int k, port;
 
     (void)user;
-    camera_count_back();
+    s_lookup_k = -1;
     if (!s_in_match || c->skip)
         return;
     k = hooked_record(c);
@@ -587,6 +594,13 @@ static void render_pre(struct xbox_mod_call *c, void *user)
     (void)c, (void)user;
     s_in_render = 1;
     s_remap_depth = 0;
+    /* The counts again, right before stage_render reads them: the frame's
+     * update ran since on_frame held them. */
+    if (s_view_on && rd32(VA_CAM_VIEWS) == s_view_array) {
+        XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = 1;
+        XBOX_MOD_MEM32(s_api, VA_VIEW_COUNT) = 1;
+        XBOX_MOD_MEM32(s_api, VA_VIEWS_WANTED) = 1;
+    }
 }
 
 static void render_post(struct xbox_mod_call *c, void *user)
@@ -1287,6 +1301,8 @@ static int init(const struct xbox_mod_api *api)
     {
         int missing = 0;
         if (!api->hook(VA_STAGE_RENDER, render_pre, render_post, 0, NULL))
+            missing++;
+        if (!api->hook(VA_CAM_LOOKUP, cam_lookup_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
             missing++;
         for (size_t i = 0; i < sizeof k_view_readers / sizeof k_view_readers[0]; i++)
             if (!api->hook(k_view_readers[i], reader_pre, reader_post, 0, NULL))
