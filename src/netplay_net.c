@@ -119,6 +119,7 @@ static struct np_stats s_stats;
 static np_sock s_listen = NP_BAD_SOCK;
 static struct link s_links[MAX_LINKS];
 static int s_refused;           /* client: the host said no; stop retrying */
+static int s_go;                /* the host started: np_started */
 
 static void event_locked(const char *fmt, ...)
 {
@@ -239,6 +240,27 @@ void np_send_pad(const uint8_t pad[NP_PAD_BYTES])
     unlock();
 }
 
+void np_go(void)
+{
+    lock();
+    if (s_running && s_cfg.role == NP_HOST && !s_go) {
+        s_go = 1;
+        queue_all(NP_GO, NULL, 0, NULL);
+        event_locked("the host started the game");
+    }
+    unlock();
+}
+
+int np_started(void)
+{
+    int g;
+
+    lock();
+    g = s_running && s_go;
+    unlock();
+    return g;
+}
+
 int np_get_pad(int port, uint8_t out[NP_PAD_BYTES])
 {
     int have;
@@ -339,6 +361,7 @@ static void close_link_locked(struct link *l, const char *why)
         }
     } else {
         event_locked("lost the host: %s", why);
+        s_go = 0;
         s_my_port = -1;
         s_mask = 0;
         for (int p = 0; p < NP_PORTS; p++)
@@ -368,6 +391,12 @@ static void host_message(struct link *l, uint8_t type, const uint8_t *p, size_t 
         }
         if (l->port > 0)
             return;
+        if (s_go) {
+            reply[0] = NP_REFUSE_STARTED;
+            queue_on(l, NP_REFUSE, reply, 1);
+            event_locked("refused a player: the game already started");
+            return;
+        }
         for (int q = 1; q < NP_PORTS; q++)
             if (!(s_mask >> q & 1)) {
                 port = q;
@@ -446,11 +475,15 @@ static void client_message(struct link *l, uint8_t type, const uint8_t *p, size_
         memcpy(s_state[p[0]], p + 5, n - 5);
         s_state_n[p[0]] = n - 5;
         s_state_seq[p[0]] = np_get32(p + 1);
+    } else if (type == NP_GO) {
+        s_go = 1;
+        event_locked("the host started the game");
     } else if (type == NP_REFUSE && n >= 1) {
         static const char *const why[] = { "", "the lobby is full",
                                            "the host runs another netplay version",
-                                           "not a BLiNX 2 netplay host" };
-        event_locked("the host refused: %s", p[0] < 4 ? why[p[0]] : "unknown reason");
+                                           "not a BLiNX 2 netplay host",
+                                           "the game already started" };
+        event_locked("the host refused: %s", p[0] < 5 ? why[p[0]] : "unknown reason");
         s_refused = 1;
         close_link_locked(l, "refused");
     } else if (type == NP_BYE) {
@@ -581,7 +614,8 @@ static int open_listen(void)
     return 1;
 }
 
-/* Blocking connect with the system's timeout, then non-blocking. */
+/* Connects without blocking: each address gets up to 5 seconds, checked
+ * every 250 ms so np_stop is never kept waiting. */
 static np_sock dial(void)
 {
     struct addrinfo hints, *res = NULL, *ai;
@@ -595,19 +629,47 @@ static np_sock dial(void)
     if (getaddrinfo(s_cfg.addr, port, &hints, &res) != 0)
         return NP_BAD_SOCK;
     for (ai = res; ai && !s_stop; ai = ai->ai_next) {
+        int done = 0;
+
         s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
         if (s == NP_BAD_SOCK)
             continue;
-        if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0)
+        set_nonblock(s);
+        if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
+            done = 1;
+        } else if (np_would_block()
+#ifdef _WIN32
+                   || WSAGetLastError() == WSAEINPROGRESS
+#endif
+                   ) {
+            for (int waited = 0; waited < 5000 && !s_stop && !done; waited += 250) {
+                fd_set wr, ex;
+                struct timeval tv = { 0, 250000 };
+                int err = 0;
+                socklen_t len = sizeof err;
+
+                FD_ZERO(&wr);
+                FD_ZERO(&ex);
+                FD_SET(s, &wr);
+                FD_SET(s, &ex);
+                if (select((int)s + 1, NULL, &wr, &ex, &tv) <= 0)
+                    continue;
+                if (FD_ISSET(s, &ex))
+                    break;
+                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &len) == 0 && err == 0)
+                    done = 1;
+                else
+                    break;
+            }
+        }
+        if (done)
             break;
         np_close(s);
         s = NP_BAD_SOCK;
     }
     freeaddrinfo(res);
-    if (s != NP_BAD_SOCK) {
-        set_nonblock(s);
+    if (s != NP_BAD_SOCK)
         set_nodelay(s);
-    }
     return s;
 }
 
@@ -810,6 +872,7 @@ int np_start(const struct np_config *cfg)
     s_cfg.name[NP_NAME - 1] = '\0';
     s_stop = 0;
     s_refused = 0;
+    s_go = 0;
     s_mask = 0;
     s_my_port = -1;
     memset(s_names, 0, sizeof s_names);
@@ -857,7 +920,7 @@ void np_stop(void)
         return;
     s_stop = 1;
 #ifdef _WIN32
-    WaitForSingleObject(s_thread, 2000);
+    WaitForSingleObject(s_thread, 5000);
     CloseHandle(s_thread);
 #else
     pthread_join(s_thread, NULL);

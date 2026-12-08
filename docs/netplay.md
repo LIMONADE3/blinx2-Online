@@ -10,41 +10,54 @@ yet, so each machine still decides those alone and they will disagree.
 
 One player hosts, the others join. Everyone needs the same build.
 
-In `config/launch.env` (in the `config` folder beside your saves; [playing.md](playing.md) says where), or as environment variables:
-
-| Who | Line |
-|---|---|
-| Host | `RECOMP_NETPLAY=host` |
-| Each other player | `RECOMP_NETPLAY=join:<host's address>` |
-| Everyone (optional) | `RECOMP_NETPLAY_NAME=<your name>` |
-
-The host listens on **TCP port 27015**; `host:27100` and
-`join:<address>:27100` pick another. An IPv6 address goes in brackets:
-`join:[2001:db8::5]`.
-
-Over the internet the host forwards TCP 27015 on their router to their
-PC, and the others join the host's public address. Without port
-forwarding, a virtual LAN (Tailscale, ZeroTier) works: join the host's
-address on it.
-
-Then:
-
-1. Everyone starts the game. The host is player 1; the others get players
-   2 to 4 in the order they connect. A card at the top left (with the
-   in-game menu layer on) shows who is in, and a message pops up when
-   someone joins or leaves.
-2. Each machine uses one controller (or the keyboard), as if it were
-   player 1's; the game puts it on that machine's player.
-3. Go to VS from the title. Every machine sees every player's presses in
-   the menus, so pick characters and the stage together, as on one
-   console.
+1. Choose **VS** in the title. A card at the top left asks **Local game**
+   or **Online game**. Local plays as before, on one console. The card
+   takes the controller while it is open: D-pad or left stick to move,
+   A (or Start) to choose, B to go back.
+2. **Online game**, then **Host a game** or **Join a game**.
+   - **Host**: the card shows the lobby: who is in, as P1 to P4. When at
+     least one other player is in, press A to start. Everyone's card
+     closes at once and the VS screens go on together.
+   - **Join**: pick a saved host (below), the last address you joined, or
+     **Enter an address**: D-pad up and down change a digit, left and
+     right move between digits, A connects. Then wait for the host to
+     start; B leaves.
+3. Each machine uses one controller (or the keyboard), as if it were
+   player 1's; the game puts it on that machine's player. Every machine
+   sees every player's presses in the menus, so pick characters and the
+   stage together, as on one console.
 4. When the match starts, each screen switches from the 4-way split to
    its own player's view, full screen. The other players' views are not
    drawn at all. Each machine sends its own character's position and
    motion every frame, and draws the others where their machines say.
    After the match, the menus are split again.
 
+**F8** (or Guide+Start) opens the card anywhere: the Local or Online
+choice outside a session, **Resume** or **Leave the online game** in one.
+It also opens it when choosing VS did not (see below).
+
+The host listens on **TCP port 27015** (`"netplay.port"` changes it for
+hosting and for addresses typed without a port). Over the internet the
+host forwards that port on their router to their PC, and the others join
+the host's public address. Without port forwarding, a virtual LAN
+(Tailscale, ZeroTier) works: join the host's address on it.
+
+Saved hosts go in your settings file, under `[mods]`:
+
+```toml
+"netplay.hosts" = "Sam=203.0.113.5, LAN box=192.168.1.20:27016"
+"netplay.name" = "Alex"
+```
+
+Starting without the menu still works, from `config/launch.env`:
+`RECOMP_NETPLAY=host` or `RECOMP_NETPLAY=join:<address>`. Such a session
+starts at boot and has no lobby screen: the host's lobby stays open.
+
 ## What to send back after a test
+
+How the card behaved: did it appear when you chose VS, or did you need
+F8? If it appeared at the wrong moment (on the stage, not the VS
+screen), the log's `team mode` lines tell me when the game sets VS.
 
 The game's log from the `logs` folder (on Windows `%LOCALAPPDATA%\BLiNX2\logs`; [playing.md](playing.md) lists the other systems). The useful lines:
 
@@ -71,8 +84,11 @@ In your settings file, under `[mods]` (quote the keys):
 
 ```toml
 [mods]
-"netplay.session" = "host"            # or "join:192.168.1.20"; RECOMP_NETPLAY wins
+"netplay.prompt" = "on"               # ask Local or Online when VS is chosen
+"netplay.hosts" = ""                  # "Name=address, address:port, ..."
+"netplay.port" = 27015
 "netplay.name" = "Sam"
+"netplay.session" = ""                # "host" or "join:<address>": no menu; RECOMP_NETPLAY wins
 "netplay.fields" = "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4"
 "netplay.match_input" = "none"        # or "relay"
 "netplay.remote" = "overwrite"        # or "skip"
@@ -81,6 +97,8 @@ In your settings file, under `[mods]` (quote the keys):
 "netplay.trace" = ""                  # e.g. "netplay-trace.tsv"
 ```
 
+- **prompt**: `off` leaves VS local without asking; F8 still opens the
+  card.
 - **fields**: the byte ranges of a player record (`0xCD2440 + i * 0x30C`)
   each machine sends for its own player: `off+len` or `lo-hi`. The default
   is the movement state (`+0x34`), position and previous position
@@ -113,6 +131,12 @@ In your settings file, under `[mods]` (quote the keys):
   others. Its own thread; latest-wins tables for pads and states.
 - `src/netplay_proto.c`: the wire format (length, type, payload),
   field lists and the state blob.
+- `src/netplay_ui.c`: the card's screens and keys (Local or Online,
+  Host or Join, the lobby, the address editor). The mod opens it when
+  `stage_team_mode` (`0xB21CB4`) turns to VS while no stage runs, takes
+  port 0 while it is open (`input_capture`), and carries out what each
+  key returns. The host's start is a message of its own (`NP_GO`): every
+  card closes on it, and the lobby then refuses newcomers.
 - `src/netplay_pad.c`: from `cat_pad_get_state`, last. This machine's pad
   goes to its own port and to the others; every other port reads its
   owner's pad, so every title sees the same players on the same ports.

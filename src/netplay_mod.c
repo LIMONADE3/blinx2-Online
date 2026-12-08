@@ -55,6 +55,7 @@
 #include "netplay_net.h"
 #include "netplay_pad.h"
 #include "netplay_proto.h"
+#include "netplay_ui.h"
 
 #define VA_PLAYERS       0x00CD2440u    /* player records, NP_RECORD each */
 #define VA_PLAYER_UPDATE 0x00176150u    /* ent_player_update(player), every frame */
@@ -70,7 +71,7 @@
 #define DEFAULT_FIELDS "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4"
 #define STALE_FRAMES   30               /* no new state for this long: let go */
 
-enum { SET_ENABLE, SET_MATCH_INPUT, SET_REMOTE, SET_VIEW, SET_N };
+enum { SET_ENABLE, SET_PROMPT, SET_MATCH_INPUT, SET_REMOTE, SET_VIEW, SET_N };
 enum { MI_NONE, MI_RELAY };
 enum { RM_OVERWRITE, RM_SKIP };
 enum { VIEW_OWN, VIEW_SPLIT };
@@ -82,9 +83,13 @@ static const char *const k_view[] = { "own", "split", NULL };
 
 static const struct xbox_mod_setting k_set[SET_N] = {
     [SET_ENABLE] = { "enable", NULL, NULL, NULL, "Online VS",
-      "Online VS lobbies. Set mods.\"netplay.session\" (or RECOMP_NETPLAY) to host or"
-      " join:<address> and restart; see docs/netplay.md.",
+      "Online VS lobbies: choose VS, then Online game, then Host or Join"
+      " ({ctl:menu} opens the menu anywhere). See docs/netplay.md.",
       NULL, XBOX_SET_ENUM, ENHANCE_LIVE_RESTART, XBOX_SET_ENABLE, 1, 0, 0, 0, k_offon },
+    [SET_PROMPT] = { "prompt", NULL, NULL, NULL, "Ask at VS",
+      "on: choosing VS in the title asks Local game or Online game, then Host or Join."
+      " off: VS is always local; {ctl:menu} still opens the menu.",
+      NULL, XBOX_SET_ENUM, ENHANCE_LIVE, 0, 1, 0, 0, 0, k_offon },
     [SET_MATCH_INPUT] = { "match_input", NULL, NULL, NULL, "Remote pads in a match",
       "none: in a match the other players' characters move only by the state their"
       " machines send. relay: their pads drive them too (animations), corrected by"
@@ -100,19 +105,53 @@ static const struct xbox_mod_setting k_set[SET_N] = {
       NULL, XBOX_SET_ENUM, ENHANCE_LIVE, 0, VIEW_OWN, 0, 0, 0, k_view },
 };
 
+enum { CTL_MENU, CTL_UP, CTL_DOWN, CTL_LEFT, CTL_RIGHT, CTL_OK, CTL_BACK, CTL_NAV, CTL_N };
+
+static const char *const k_menu_def[] = { "F8", "guide+start", NULL };
+static const char *const k_up_def[] = { "dpad_up", NULL };
+static const char *const k_down_def[] = { "dpad_down", NULL };
+static const char *const k_left_def[] = { "dpad_left", NULL };
+static const char *const k_right_def[] = { "dpad_right", NULL };
+static const char *const k_ok_def[] = { "a", "start", NULL };
+static const char *const k_back_def[] = { "b", "back", NULL };
+static const char *const k_nav_def[] = { "left_stick", NULL };
+#define IN_MENU "in the Online VS menu"
+
+static const struct xbox_mod_control k_ctl[CTL_N] = {
+    /* id, label, help, when, kind, defaults, aliases, env */
+    [CTL_MENU] = { "menu", "Online VS menu",
+      "Opens the menu: Local or Online, Host or Join; in a session, Leave.", NULL,
+      XBOX_CTL_ACTION, k_menu_def, NULL, NULL },
+    [CTL_UP] = { "up", "Up", NULL, IN_MENU, XBOX_CTL_BUTTON, k_up_def, NULL, NULL },
+    [CTL_DOWN] = { "down", "Down", NULL, IN_MENU, XBOX_CTL_BUTTON, k_down_def, NULL, NULL },
+    [CTL_LEFT] = { "left", "Left", NULL, IN_MENU, XBOX_CTL_BUTTON, k_left_def, NULL, NULL },
+    [CTL_RIGHT] = { "right", "Right", NULL, IN_MENU, XBOX_CTL_BUTTON, k_right_def, NULL, NULL },
+    [CTL_OK] = { "ok", "Choose", NULL, IN_MENU, XBOX_CTL_BUTTON, k_ok_def, NULL, NULL },
+    [CTL_BACK] = { "back", "Back", NULL, IN_MENU, XBOX_CTL_BUTTON, k_back_def, NULL, NULL },
+    [CTL_NAV] = { "nav", "Move", NULL, IN_MENU, XBOX_CTL_STICK, k_nav_def, NULL, NULL },
+};
+
 static const struct xbox_mod_desc k_desc = {
     XBOX_MOD_DESC_VERSION, sizeof k_desc, "Online VS",
-    "Online lobbies for the VS mode: each player's machine sends where its own"
-    " character is. Milestone 1: movement only; shots, hits and items are not shared yet.",
+    "Online lobbies for the VS mode: choose VS, then Online game, then Host or Join."
+    " Each player's machine sends where its own character is. Movement only so far:"
+    " shots, hits and items are not shared yet.",
     NULL, "0.1",
-    k_set, SET_N, NULL, 0
+    k_set, SET_N, k_ctl, CTL_N
 };
 
 static const struct xbox_mod s_mod;
 static const struct xbox_mod_api *s_api;
 
 /* Guest thread. */
-static int s_on, s_started;
+static int s_on, s_ready;               /* s_ready: the frame and hook are in */
+static struct npui s_ui;
+static int s_act_menu = -1;
+static uint16_t s_tcp_port = NP_DEFAULT_PORT;
+static char s_name[NP_NAME];
+static char s_note[96];
+static uint32_t s_note_at;
+static int s_vs_frames, s_vs_asked;
 static struct np_field s_fields[NP_MAX_FIELDS];
 static int s_n_fields;
 static int s_owners[NP_PORTS];
@@ -365,35 +404,268 @@ static void view_hold(void)
 
 void netplay_stage_setup(void)
 {
-    if (s_api && s_started) {
+    if (s_api && s_ready) {
         view_restore("stage setup");
         s_view_tried = 0;
     }
 }
 
+/* ── the menu (netplay_ui.c) ──────────────────────────────────────────── */
+
+/* The keys, each with its own edge and repeat: a held direction repeats
+ * after 18 frames, every 5. */
+static const int k_key_ctl[] = { CTL_UP, CTL_DOWN, CTL_LEFT, CTL_RIGHT, CTL_OK, CTL_BACK };
+static const int k_key_of[] = { NPUI_UP, NPUI_DOWN, NPUI_LEFT, NPUI_RIGHT, NPUI_OK, NPUI_BACK };
+#define N_KEYS 6
+
+static int s_key_held[N_KEYS];
+
+static int button(int ctl)
+{
+    struct xbox_ctl_value v;
+
+    return s_api->control_value(&k_desc, (uint32_t)ctl, &v) && v.raw[0] > 64;
+}
+
+/* What is down now, the stick counting as the D-pad. */
+static void keys_now(int down[N_KEYS])
+{
+    struct xbox_ctl_value v;
+    int sx = 0, sy = 0;
+
+    if (s_api->control_value(&k_desc, CTL_NAV, &v)) {
+        sx = v.raw[0];
+        sy = v.raw[1];
+    }
+    for (int i = 0; i < N_KEYS; i++)
+        down[i] = button(k_key_ctl[i]);
+    down[0] |= sy > 16000;
+    down[1] |= sy < -16000;
+    down[2] |= sx < -16000;
+    down[3] |= sx > 16000;
+}
+
+/* At an open, what is already down (the A that chose VS) waits for its
+ * release. */
+static void keys_arm(void)
+{
+    int down[N_KEYS];
+
+    keys_now(down);
+    for (int i = 0; i < N_KEYS; i++)
+        s_key_held[i] = down[i] ? -1 : 0;
+}
+
+static int key_next(void)
+{
+    int down[N_KEYS], key = NPUI_NONE;
+
+    keys_now(down);
+    for (int i = 0; i < N_KEYS; i++) {
+        if (!down[i]) {
+            s_key_held[i] = 0;
+            continue;
+        }
+        if (s_key_held[i] < 0)
+            continue;                   /* held since the open */
+        s_key_held[i]++;
+        if (key != NPUI_NONE)
+            continue;
+        if (s_key_held[i] == 1
+            || (i < 4 && s_key_held[i] > 18 && (s_key_held[i] - 18) % 5 == 0))
+            key = k_key_of[i];
+    }
+    return key;
+}
+
+static void toast(const char *fmt, const char *arg)
+{
+    if (s_api->size >= offsetof(struct xbox_mod_api, toast) + sizeof s_api->toast && s_api->toast)
+        s_api->toast(&s_mod, fmt, arg);
+}
+
+static void set_active(int on)
+{
+    if (s_api->size >= offsetof(struct xbox_mod_api, active) + sizeof s_api->active
+        && s_api->active)
+        s_api->active(&s_mod, on);
+}
+
+static int capture(int on)
+{
+    if (!on) {
+        s_api->input_capture(0);
+        return 0;
+    }
+#if XBOX_MOD_API_VERSION >= 9
+    if (s_api->size >= offsetof(struct xbox_mod_api, input_capture_try)
+                           + sizeof s_api->input_capture_try
+        && s_api->input_capture_try)
+        return s_api->input_capture_try(1);
+#endif
+    s_api->input_capture(1);
+    return 0;
+}
+
+/* Opens the card on screen: takes port 0, so the game waits behind it. */
+static void menu_open(int screen)
+{
+    if (s_ui.screen != NPUI_CLOSED) {
+        npui_open(&s_ui, screen);
+        return;
+    }
+    if (capture(1) < 0) {
+        s_api->log(&s_mod, "menu: port 0 is a pad recording's; not opened");
+        return;
+    }
+    npui_open(&s_ui, screen);
+    keys_arm();
+    s_api->log(&s_mod, "menu opened");
+}
+
+static void menu_closed(void)
+{
+    capture(0);
+    s_api->log(&s_mod, "menu closed");
+}
+
+static int session_start(int role, const char *addr)
+{
+    struct np_config cfg;
+    char spec[NPUI_ADDR_LEN + 8];
+
+    if (role == NP_HOST)
+        snprintf(spec, sizeof spec, "host:%u", s_tcp_port);
+    else
+        snprintf(spec, sizeof spec, "join:%s", addr);
+    if (!np_config_parse(spec, &cfg)) {
+        snprintf(s_note, sizeof s_note, "\"%.60s\" is not an address", addr ? addr : "");
+        s_note_at = s_frame;
+        return 0;
+    }
+    if (role == NP_JOIN && !strchr(addr, ']') && !strchr(addr, ':'))
+        cfg.port = s_tcp_port;
+    snprintf(cfg.name, sizeof cfg.name, "%s", s_name);
+    if (!np_start(&cfg))
+        return 0;
+    set_active(1);
+    s_api->log(&s_mod, "%s from the menu", role == NP_HOST ? "hosting" : "joining");
+    return 1;
+}
+
+static void session_end(const char *why)
+{
+    if (np_role() == NP_OFF)
+        return;
+    view_restore(why);
+    np_stop();
+    netplay_pad_set_match(0, 0);
+    s_in_match = 0;
+    set_active(0);
+    s_api->log(&s_mod, "the session ended (%s)", why);
+}
+
+static void run(int cmd)
+{
+    switch (cmd) {
+    case NPUI_C_LOCAL:
+        s_api->log(&s_mod, "menu: a local game");
+        menu_closed();
+        break;
+    case NPUI_C_HOST:
+        session_start(NP_HOST, NULL);
+        break;
+    case NPUI_C_JOIN:
+        session_start(NP_JOIN, s_ui.target);
+        break;
+    case NPUI_C_CANCEL:
+        session_end("cancelled in the menu");
+        break;
+    case NPUI_C_GO:
+        np_go();
+        npui_started(&s_ui);
+        menu_closed();
+        break;
+    case NPUI_C_RESUME:
+        menu_closed();
+        break;
+    case NPUI_C_LEAVE:
+        session_end("left from the menu");
+        menu_closed();
+        break;
+    }
+}
+
+static void view_of_session(struct npui_view *v)
+{
+    char nm[NP_NAME];
+
+    memset(v, 0, sizeof *v);
+    v->my_port = np_my_port();
+    v->connected = v->my_port >= 0;
+    v->ports = np_ports();
+    v->tcp_port = s_tcp_port;
+    for (int p = 0; p < NP_PORTS; p++) {
+        np_name(p, nm);
+        if (v->ports >> p & 1)
+            snprintf(v->names[p], sizeof v->names[p], "%s", nm);
+    }
+    v->note = s_note[0] && s_frame - s_note_at < 300 ? s_note : NULL;
+}
+
+/* VS chosen in the title: stage_team_mode's low byte turns 3 while no
+ * stage runs (no player update for 30 frames) and no session is on. Once
+ * per visit: it asks again only after the mode leaves VS. */
+static void watch_vs(uint32_t team)
+{
+    int vs = (team & 0xFFu) == TEAM_MODE_VS;
+
+    if (!vs) {
+        s_vs_frames = 0;
+        s_vs_asked = 0;
+        return;
+    }
+    if (s_vs_asked || np_role() != NP_OFF || s_ui.screen != NPUI_CLOSED
+        || s_frame - s_updates_frame < 30
+        || s_api->setting(&k_desc, SET_PROMPT) == 0)
+        return;
+    if (++s_vs_frames < 10)
+        return;
+    s_vs_asked = 1;
+    s_api->log(&s_mod, "VS chosen (team mode %u): asking local or online", team);
+    menu_open(NPUI_MODE);
+}
+
 static void card(void)
 {
     char text[sizeof s_shown], nm[NP_NAME];
-    struct np_stats st;
     uint32_t ports = np_ports();
     int my = np_my_port(), len;
 
-    np_get_stats(&st);
-    len = snprintf(text, sizeof text, "Online VS\n%s",
-                   np_role() == NP_HOST ? "hosting" : my >= 0 ? "joined" : "connecting...");
-    if (my >= 0)
-        len += snprintf(text + len, sizeof text - (size_t)len, ", you are P%d", my + 1);
-    for (int p = 0; p < NP_PORTS; p++) {
-        if (!(ports >> p & 1) || p == my)
-            continue;
-        np_name(p, nm);
-        len += snprintf(text + len, sizeof text - (size_t)len, "\nP%d %s%s", p + 1, nm,
-                        s_in_match ? (s_frame - s_seen_at[p] <= STALE_FRAMES ? "  synced" : "  no state")
-                                   : "");
+    if (s_ui.screen != NPUI_CLOSED) {
+        struct npui_view v;
+        view_of_session(&v);
+        npui_text(&s_ui, &v, text, sizeof text);
+    } else if (np_role() == NP_OFF) {
+        text[0] = '\0';
+    } else {
+        len = snprintf(text, sizeof text, "Online VS\n%s",
+                       np_role() == NP_HOST ? "hosting" : my >= 0 ? "joined" : "connecting...");
+        if (my >= 0)
+            len += snprintf(text + len, sizeof text - (size_t)len, ", you are P%d", my + 1);
+        for (int p = 0; p < NP_PORTS; p++) {
+            if (!(ports >> p & 1) || p == my)
+                continue;
+            np_name(p, nm);
+            len += snprintf(text + len, sizeof text - (size_t)len, "\nP%d %s%s", p + 1, nm,
+                            s_in_match ? (s_frame - s_seen_at[p] <= STALE_FRAMES ? "  synced"
+                                                                                 : "  no state")
+                                       : "");
+        }
+        if (s_in_match)
+            snprintf(text + len, sizeof text - (size_t)len, "\nmatch: sending %u B/frame",
+                     (unsigned)np_fields_bytes(s_fields, s_n_fields));
     }
-    if (s_in_match)
-        snprintf(text + len, sizeof text - (size_t)len, "\nmatch: sending %u B/frame",
-                 (unsigned)np_fields_bytes(s_fields, s_n_fields));
     if (strcmp(text, s_shown) == 0)
         return;
     memcpy(s_shown, text, sizeof s_shown);
@@ -407,14 +679,16 @@ static void on_frame(void *user)
     int match, my;
 
     (void)user;
-    if (!s_started || !s_api->mem)
+    if (!s_ready || !s_api->mem)
         return;
     s_frame++;
 
-    while (np_next_event(ev, sizeof ev))
-        if (s_api->size >= offsetof(struct xbox_mod_api, toast) + sizeof s_api->toast
-            && s_api->toast)
-            s_api->toast(&s_mod, "Online VS: %s", ev);
+    while (np_next_event(ev, sizeof ev)) {
+        snprintf(s_note, sizeof s_note, "%s", ev);
+        s_note_at = s_frame;
+        if (s_ui.screen == NPUI_CLOSED)
+            toast("Online VS: %s", ev);
+    }
 
     team = rd32(VA_TEAM_MODE);
     np = rd32(VA_N_PLAYERS);
@@ -423,6 +697,28 @@ static void on_frame(void *user)
         s_last_team_mode = team;
         s_last_n = np;
     }
+
+    /* The menu: the hotkey, VS chosen, the keys, the host's start. */
+    if (s_on && s_act_menu >= 0 && s_api->action_pressed(s_act_menu)) {
+        if (s_ui.screen != NPUI_CLOSED && s_ui.screen != NPUI_HOST && s_ui.screen != NPUI_JOINING) {
+            npui_open(&s_ui, NPUI_CLOSED);
+            menu_closed();
+        } else if (s_ui.screen == NPUI_CLOSED) {
+            menu_open(np_role() != NP_OFF ? NPUI_SESSION : NPUI_MODE);
+        }
+    }
+    if (s_on)
+        watch_vs(team);
+    if (s_ui.screen != NPUI_CLOSED) {
+        struct npui_view v;
+        view_of_session(&v);
+        run(npui_key(&s_ui, key_next(), &v));
+        if (s_ui.screen == NPUI_JOINING && np_started() && npui_started(&s_ui)) {
+            toast("Online VS: %s", "the host started");
+            menu_closed();
+        }
+    }
+
     my = np_my_port();
     /* The mode's low byte: the symbol notes compare it as a value, its width
      * is not known; the log line above shows the whole word. */
@@ -475,12 +771,18 @@ static void on_enable(int on, void *user)
 {
     (void)user;
     s_on = on;
+    if (!on) {
+        if (s_ui.screen != NPUI_CLOSED) {
+            npui_open(&s_ui, NPUI_CLOSED);
+            menu_closed();
+        }
+        session_end("the mod was turned off");
+    }
 }
 
 static void shutdown_mod(void)
 {
-    if (s_started)
-        np_stop();
+    np_stop();
     if (s_trace)
         fflush(s_trace);
 }
@@ -488,7 +790,7 @@ static void shutdown_mod(void)
 static int init(const struct xbox_mod_api *api)
 {
     struct np_config cfg;
-    const char *session, *fields, *owners, *trace, *name;
+    const char *session, *fields, *owners, *trace, *name, *hosts;
 
     s_api = api;
     api->cfg_bind_env("mods.netplay.session", RENV_NETPLAY);
@@ -498,21 +800,20 @@ static int init(const struct xbox_mod_api *api)
     fields = api->cfg_string("mods.netplay.fields", DEFAULT_FIELDS);
     owners = api->cfg_string("mods.netplay.owners", "");
     trace = api->cfg_string("mods.netplay.trace", "");
+    hosts = api->cfg_string("mods.netplay.hosts", "");
+    s_tcp_port = (uint16_t)api->cfg_int("mods.netplay.port", NP_DEFAULT_PORT);
+    if (!s_tcp_port)
+        s_tcp_port = NP_DEFAULT_PORT;
     s_on = api->setting(&k_desc, SET_ENABLE) != 0;
+    snprintf(s_name, sizeof s_name, "%s", name);
+    npui_init(&s_ui, hosts);
+    set_active(0);      /* out of the golden's [ENHANCE] mods= until a session */
 
     if (!np_config_parse(session, &cfg)) {
         api->log(&s_mod, "netplay.session \"%s\": not host, host:<port> or join:<address>[:port]",
                  session);
-        return 1;
+        cfg.role = NP_OFF;
     }
-    if (cfg.role == NP_OFF || !s_on) {
-        /* No session: the mod stays, inert, and out of the golden's
-         * [ENHANCE] mods= token (a stock run prints none). */
-        if (api->size >= offsetof(struct xbox_mod_api, active) + sizeof api->active && api->active)
-            api->active(&s_mod, 0);
-        return 0;
-    }
-
     s_n_fields = np_fields_parse(fields, s_fields, NP_MAX_FIELDS);
     if (s_n_fields <= 0) {
         api->log(&s_mod, "netplay.fields \"%s\" is not a list like %s: using that", fields,
@@ -525,6 +826,8 @@ static int init(const struct xbox_mod_api *api)
             api->log(&s_mod, "netplay.owners \"%s\" is not a list like 0,1,2,3: ignored", owners);
         s_have_owners = n > 0;
     }
+    if (!s_on)
+        return 0;       /* off: inert until the next start */
     if (api->size < offsetof(struct xbox_mod_api, status) + sizeof api->status || !api->status) {
         api->log(&s_mod, "this toolkit has no status card: no online play");
         return 1;
@@ -538,6 +841,7 @@ static int init(const struct xbox_mod_api *api)
         return 1;
     }
     api->on_enable(on_enable, NULL);
+    s_act_menu = api->control_action(&k_desc, CTL_MENU);
     if (trace[0]) {
         s_trace = fopen(trace, "w");
         if (s_trace)
@@ -545,17 +849,24 @@ static int init(const struct xbox_mod_api *api)
         else
             api->log(&s_mod, "cannot write the trace %s", trace);
     }
-    snprintf(cfg.name, sizeof cfg.name, "%s", name);
-    if (!np_start(&cfg)) {
-        char ev[96];
-        while (np_next_event(ev, sizeof ev))
-            api->log(&s_mod, "%s", ev);
-        api->log(&s_mod, "the session did not start");
-        return 1;
+    s_ready = 1;
+
+    /* RECOMP_NETPLAY: a session from the start, without the menu or the
+     * host's start (the lobby stays open). */
+    if (cfg.role != NP_OFF) {
+        snprintf(cfg.name, sizeof cfg.name, "%s", name);
+        if (!np_start(&cfg)) {
+            char ev[96];
+            while (np_next_event(ev, sizeof ev))
+                api->log(&s_mod, "%s", ev);
+            api->log(&s_mod, "the session did not start");
+            return 0;
+        }
+        set_active(1);
+        api->log(&s_mod, "%s from the settings, %d fields (%u bytes) a frame",
+                 cfg.role == NP_HOST ? "hosting" : "joining", s_n_fields,
+                 (unsigned)np_fields_bytes(s_fields, s_n_fields));
     }
-    s_started = 1;
-    api->log(&s_mod, "%s, %d fields (%u bytes) a frame", cfg.role == NP_HOST ? "hosting" : "joining",
-             s_n_fields, (unsigned)np_fields_bytes(s_fields, s_n_fields));
     return 0;
 }
 

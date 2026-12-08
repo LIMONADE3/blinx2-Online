@@ -230,6 +230,8 @@ int main(int argc, char **argv)
     }
     while (np_next_event(ev, sizeof ev))
         printf("EVENT %s\n", ev);
+    if (argc > 5 && !strcmp(argv[5], "go"))
+        np_go();
     printf("PORT %d MASK %x\n", my, np_ports());
     fflush(stdout);
     if (my < 0) { np_stop(); return 0; }
@@ -270,6 +272,7 @@ int main(int argc, char **argv)
                got[0xEC], got[0x157], n && p != my ? seq > 100 : 0, nm);
     }
     printf("MASKVIEW %x\n", netplay_pad_mask(0x1));
+    printf("STARTED %d\n", np_started());
     fflush(stdout);
     nap(hold);
     while (np_next_event(ev, sizeof ev))
@@ -421,6 +424,211 @@ int main(int argc, char **argv)
         assert line == want, (k, line, want)
 
 
+@need_cc
+@need_posix
+def test_session_start_closes_the_lobby():
+    """The host's start reaches the client (np_started), and a machine that
+    comes after it is refused: the game already started."""
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "session")
+        _compile(SESSION_DRIVER, ["netplay_proto.c", "netplay_net.c", "netplay_pad.c"], exe)
+        port = _free_port()
+        run = lambda spec, name, want, hold, *extra: subprocess.Popen(  # noqa: E731
+            [exe, spec, name, str(want), str(hold), *extra], stdout=subprocess.PIPE, text=True)
+        host = run(f"host:{port}", "H", 2, 2500, "go")
+        time.sleep(0.3)
+        client = run(f"join:127.0.0.1:{port}", "C", 2, 1500)
+        time.sleep(1.2)
+        late = run(f"join:127.0.0.1:{port}", "L", 2, 0)
+        outs = [p.communicate(timeout=30)[0] for p in (host, client, late)]
+    host_out, client_out, late_out = outs
+    assert "STARTED 1" in host_out, host_out
+    assert "STARTED 1" in client_out, client_out
+    assert "the host started the game" in client_out, client_out
+    assert "refused: the game already started" in late_out, late_out
+    assert "refused a player: the game already started" in host_out, host_out
+
+
+UI_DRIVER = r"""
+#include <stdio.h>
+#include <string.h>
+#include "netplay_ui.h"
+
+static int fails;
+#define CHECK(c) do { if (!(c)) { printf("FAIL %d: %s\n", __LINE__, #c); fails++; } } while (0)
+
+static int lines(const char *t)
+{
+    int n = 1;
+    for (; *t; t++) n += *t == '\n';
+    return n;
+}
+
+static void text_ok(const struct npui *u, const struct npui_view *v)
+{
+    char t[1024];
+    const char *l;
+    npui_text(u, v, t, sizeof t);
+    CHECK(lines(t) <= 6);
+    for (l = t; *l;) {
+        const char *e = strchr(l, '\n');
+        size_t n = e ? (size_t)(e - l) : strlen(l);
+        CHECK(n < 120);
+        l += n + (e ? 1 : 0);
+    }
+}
+
+int main(void)
+{
+    struct npui u;
+    struct npui_view v;
+    char t[1024], a[64];
+
+    memset(&v, 0, sizeof v);
+    v.my_port = -1;
+    v.tcp_port = 27015;
+
+    /* hosts from the setting */
+    CHECK(npui_init(&u, " Sam = 203.0.113.5 , 192.168.1.20:27016,, Box=box.lan ") == 3);
+    CHECK(!strcmp(u.host_label[0], "Sam") && !strcmp(u.host_addr[0], "203.0.113.5"));
+    CHECK(!strcmp(u.host_label[1], "192.168.1.20:27016") && !strcmp(u.host_addr[1], "192.168.1.20:27016"));
+    CHECK(!strcmp(u.host_label[2], "Box") && !strcmp(u.host_addr[2], "box.lan"));
+    CHECK(u.screen == NPUI_CLOSED);
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_NONE);   /* closed: keys do nothing */
+
+    /* VS: Local closes */
+    npui_open(&u, NPUI_MODE);
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(strstr(t, "> Local game") && strstr(t, "  Online game"));
+    text_ok(&u, &v);
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_LOCAL && u.screen == NPUI_CLOSED);
+    npui_open(&u, NPUI_MODE);
+    CHECK(npui_key(&u, NPUI_BACK, &v) == NPUI_C_LOCAL);
+
+    /* Online, Host, back cancels, then host again and start with 2 */
+    npui_open(&u, NPUI_MODE);
+    CHECK(npui_key(&u, NPUI_DOWN, &v) == NPUI_C_NONE && u.cur == 1);
+    CHECK(npui_key(&u, NPUI_DOWN, &v) == NPUI_C_NONE && u.cur == 0);   /* wraps */
+    npui_key(&u, NPUI_UP, &v);
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_NONE && u.screen == NPUI_ONLINE);
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_HOST && u.screen == NPUI_HOST);
+    v.my_port = 0; v.ports = 1; v.connected = 1;
+    strcpy(v.names[0], "Me");
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(strstr(t, "TCP port 27015") && strstr(t, "P1 You") && strstr(t, "Waiting for players"));
+    text_ok(&u, &v);
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_NONE);     /* alone: no start */
+    CHECK(npui_key(&u, NPUI_BACK, &v) == NPUI_C_CANCEL && u.screen == NPUI_ONLINE);
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_HOST);
+    v.ports = 0x5; strcpy(v.names[2], "Sam");
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(strstr(t, "P3 Sam") && strstr(t, "P2 --") && strstr(t, "{ctl:ok} start"));
+    text_ok(&u, &v);
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_GO);
+    CHECK(npui_started(&u) == 1 && u.screen == NPUI_CLOSED);
+    CHECK(npui_started(&u) == 0);
+
+    /* Join: a saved host */
+    memset(&v, 0, sizeof v); v.my_port = -1;
+    npui_open(&u, NPUI_ONLINE);
+    npui_key(&u, NPUI_DOWN, &v);
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_NONE && u.screen == NPUI_JOIN);
+    npui_key(&u, NPUI_DOWN, &v);
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_JOIN && !strcmp(u.target, "192.168.1.20:27016"));
+    CHECK(u.screen == NPUI_JOINING);
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(strstr(t, "Connecting to 192.168.1.20:27016"));
+    v.note = "the host refused: the lobby is full";
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(strstr(t, "the lobby is full"));
+    v.note = NULL;
+    v.connected = 1; v.my_port = 1; v.ports = 3; strcpy(v.names[0], "Host");
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(strstr(t, "In Host's lobby as P2") && strstr(t, "P2 You") && strstr(t, "Waiting for the host"));
+    text_ok(&u, &v);
+    CHECK(npui_key(&u, NPUI_BACK, &v) == NPUI_C_CANCEL && u.screen == NPUI_JOIN);
+
+    /* the last address joins the list, once */
+    memset(&v, 0, sizeof v); v.my_port = -1;
+    CHECK(!strcmp(u.last, "192.168.1.20:27016"));
+    u.cur = 0;
+    for (int i = 0; i < 3; i++) npui_key(&u, NPUI_DOWN, &v);
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(strstr(t, "> Enter an address"));     /* the last is a saved host: not repeated */
+    text_ok(&u, &v);
+
+    /* the address editor */
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_NONE && u.screen == NPUI_ADDR);
+    npui_addr(&u, a, sizeof a);
+    CHECK(!strcmp(a, "0.0.0.0"));                 /* the last had a port: not prefilled */
+    CHECK(npui_addr_set(&u, "10.0.0.5") == 1);
+    CHECK(npui_addr_set(&u, "10.0.0.256") == 0);
+    CHECK(npui_addr_set(&u, "10.0.0.5x") == 0);
+    npui_addr(&u, a, sizeof a);
+    CHECK(!strcmp(a, "10.0.0.5"));
+    u.addr_cur = 0;
+    npui_key(&u, NPUI_UP, &v);                    /* 110.000.000.005 */
+    npui_key(&u, NPUI_LEFT, &v);                  /* wraps to the last digit */
+    CHECK(u.addr_cur == 11);
+    npui_key(&u, NPUI_DOWN, &v);                  /* 5 -> 4 */
+    npui_key(&u, NPUI_RIGHT, &v);
+    CHECK(u.addr_cur == 0);
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(strstr(t, "[1]10.000.000.004"));
+    text_ok(&u, &v);
+    npui_addr(&u, a, sizeof a);
+    CHECK(!strcmp(a, "110.0.0.4"));
+    npui_key(&u, NPUI_UP, &v); npui_key(&u, NPUI_UP, &v);    /* 310: over 255 */
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(strstr(t, "over 255"));
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_NONE && u.screen == NPUI_ADDR);
+    u.digits[0] = '0';                            /* back to 010: under 255 again */
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_JOIN && !strcmp(u.target, "10.0.0.4"));
+    CHECK(!strcmp(u.last, "10.0.0.4"));
+    npui_key(&u, NPUI_BACK, &v);                  /* cancel: back to JOIN */
+    u.cur = 0;
+    for (int i = 0; i < 3; i++) npui_key(&u, NPUI_DOWN, &v);
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(strstr(t, "> Last: 10.0.0.4"));
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_JOIN && !strcmp(u.target, "10.0.0.4"));
+    CHECK(npui_started(&u) == 1);                 /* the host started: JOINING closes */
+
+    /* the session menu */
+    npui_open(&u, NPUI_SESSION);
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_RESUME && u.screen == NPUI_CLOSED);
+    npui_open(&u, NPUI_SESSION);
+    npui_key(&u, NPUI_DOWN, &v);
+    CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_LEAVE && u.screen == NPUI_CLOSED);
+    npui_open(&u, NPUI_SESSION);
+    CHECK(npui_key(&u, NPUI_BACK, &v) == NPUI_C_RESUME);
+    CHECK(npui_started(&u) == 0);
+
+    /* closed: no text */
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(t[0] == '\0');
+    /* no saved hosts: the join list is only Enter */
+    CHECK(npui_init(&u, "") == 0);
+    npui_open(&u, NPUI_JOIN);
+    npui_text(&u, &v, t, sizeof t);
+    CHECK(strstr(t, "> Enter an address"));
+    npui_key(&u, NPUI_DOWN, &v);
+    CHECK(u.cur == 0);
+
+    printf(fails ? "FAILED %d\n" : "ALL OK\n", fails);
+    return fails != 0;
+}
+"""
+
+
+@need_cc
+def test_menu():
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "ui")
+        _compile(UI_DRIVER, ["netplay_ui.c"], exe)
+        r = subprocess.run([exe], capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0 and "ALL OK" in r.stdout, r.stdout + r.stderr
+
+
 def _read(*p):
     with open(os.path.join(ROOT, *p), encoding="utf-8") as f:
         return f.read()
@@ -449,7 +657,7 @@ def test_glue():
     assert setup.index("netplay_stage_setup();") < setup.index("sub_000606F0_gen")
 
     cmake = _read("CMakeLists.txt")
-    for s in ("netplay_proto.c", "netplay_net.c", "netplay_pad.c", "netplay_mod.c"):
+    for s in ("netplay_proto.c", "netplay_net.c", "netplay_pad.c", "netplay_ui.c", "netplay_mod.c"):
         assert f"src/{s}" in cmake, s
     assert "ws2_32" in cmake
 
@@ -461,7 +669,7 @@ def test_keys_documented():
         assert f'"{k}"' in env, k
         assert f"| `{k}` | `{k}`" in doc, k
     for k in ("netplay.enable", "netplay.session", "netplay.fields", "netplay.match_input",
-              "netplay.owners", "netplay.view"):
+              "netplay.owners", "netplay.view", "netplay.prompt", "netplay.hosts"):
         assert f'mods."{k}"' in doc, k
     assert '"mods.netplay.enable" = "on"' in _read("game.toml")
     assert os.path.exists(os.path.join(ROOT, "docs", "netplay.md"))

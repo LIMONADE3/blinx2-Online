@@ -119,6 +119,7 @@ set(GAME_SOURCES
     src/netplay_proto.c
     src/netplay_net.c
     src/netplay_pad.c
+    src/netplay_ui.c
     src/netplay_mod.c
     # Add game-specific sources here, e.g.:
     # src/asset_loader.c

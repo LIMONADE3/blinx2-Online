@@ -28,8 +28,10 @@ struct np_config {
 int np_config_parse(const char *text, struct np_config *cfg);
 
 /* Starts the session thread; 0 when it cannot (sockets, a second start).
- * The host listens at once; a client connects and keeps retrying every
- * two seconds until the host answers or refuses. */
+ * The host listens at once; a client connects (each try gives up after 5
+ * seconds) and keeps retrying every two seconds until the host answers or
+ * refuses. np_stop returns within a quarter second even mid-connect, so
+ * the game's thread may call both. */
 int np_start(const struct np_config *cfg);
 
 /* Says goodbye and ends the thread. */
@@ -39,6 +41,14 @@ int np_role(void);              /* enum np_role */
 int np_my_port(void);           /* 0 on the host; 1..3 once welcomed; -1 before */
 uint32_t np_ports(void);        /* ports with a player, mine included */
 void np_name(int port, char out[NP_NAME]);
+
+/* The host: start the game. The clients get NP_GO, the lobby closes to
+ * new players (they are refused: the game started). */
+void np_go(void);
+
+/* Whether the host started (on the host, after np_go; on a client, once
+ * NP_GO arrived). Cleared when the link to the host drops. */
+int np_started(void);
 
 /* This machine's pad, once a frame: sent when it changes and every 15
  * calls as a keep-alive. */
