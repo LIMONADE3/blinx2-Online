@@ -130,11 +130,16 @@
 /* One character's fields (an entity of NP_ENTITY bytes); every member of
  * the team sends them: movement, then the weapon in hand (+0x3E), hit-stun
  * (+0x60), hp (+0x6C) and ammo and capacity (+0x209). */
-/* Every character byte ent_player_update writes (position, facing, motion,
+/* +2 is the character's state (+3 the one before it: the game's state
+ * change writes both, and the state's entry runs on that change); it is
+ * applied only when the owner's state changes (apply_entity), so a hit
+ * puts the remote character in its hurt state here too, with its scream
+ * and blink, once.
+ * Every character byte ent_player_update writes (position, facing, motion,
  * animation, health, timers), but for its pointers (+0x1C8..+0x208, +0x2AC,
  * +0x2C0, +0x2E4, +0x2F0) and its vacuum (+0x208..+0x274: the held items'
  * pointers and count, which the item claims settle). */
-#define DEFAULT_FIELDS "0xA+56,0x4B+11,0x5B+98,0xC6+82,0x12C+28,0x14C+52,0x184+40,0x274+56,0x2B0+14,0x2D8+10,0x2E8+8,0x2F8+18"
+#define DEFAULT_FIELDS "0x2+1,0xA+56,0x4B+11,0x5B+98,0xC6+82,0x12C+28,0x14C+52,0x184+40,0x274+56,0x2B0+14,0x2D8+10,0x2E8+8,0x2F8+18"
 #define STALE_FRAMES   30               /* no new state for this long: let go */
 
 enum { SET_ENABLE, SET_PROMPT, SET_MATCH_INPUT, SET_REMOTE, SET_VIEW, SET_ROUND, SET_ITEMS, SET_N };
@@ -324,12 +329,27 @@ static int hooked_record(const struct xbox_mod_call *c)
 }
 
 /* Writes entity e's part of its team's latest state; 1 when written. */
+#define ENT_STATE 2u
+static uint8_t s_state_got[NP_ENTITIES];
+static uint8_t s_state_have[NP_ENTITIES];
+
 static int apply_entity(int e, const uint8_t *blob, size_t n)
 {
-    int k = e / NP_MEMBERS, m = e % NP_MEMBERS;
+    int k = e / NP_MEMBERS, m = e % NP_MEMBERS, ok;
+    uint8_t *st = at(VA_PLAYERS + (uint32_t)k * NP_RECORD + (uint32_t)m * NP_ENTITY + ENT_STATE);
+    uint8_t mine = *st;
 
-    return np_state_apply_range(blob, n, at(VA_PLAYERS + (uint32_t)k * NP_RECORD), NP_RECORD,
-                                (size_t)m * NP_ENTITY, (size_t)(m + 1) * NP_ENTITY) >= 0;
+    ok = np_state_apply_range(blob, n, at(VA_PLAYERS + (uint32_t)k * NP_RECORD), NP_RECORD,
+                              (size_t)m * NP_ENTITY, (size_t)(m + 1) * NP_ENTITY) >= 0;
+    if (ok && e >= 0 && e < NP_ENTITIES) {
+        /* The owner's state: taken when it changes there, else this
+         * machine's own goes on (no entry run twice). */
+        if (s_state_have[e] && *st == s_state_got[e])
+            *st = mine;
+        else
+            s_state_got[e] = *st, s_state_have[e] = 1;
+    }
+    return ok;
 }
 
 static int remote_port_of(int k)
@@ -2703,6 +2723,7 @@ static void on_frame(void *user)
         s_team_logged = 0;
         s_match_frames = 0;
         memset(s_ent_hooked_n, 0, sizeof s_ent_hooked_n);
+        memset(s_state_have, 0, sizeof s_state_have);
         item_sync_reset();
         if (match)
             log_players();

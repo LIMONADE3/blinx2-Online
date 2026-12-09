@@ -108,7 +108,7 @@ In your settings file, under `[mods]` (quote the keys):
 "netplay.port" = 47250
 "netplay.name" = "Sam"
 "netplay.session" = ""                # "host" or "join:<address>": no menu; RECOMP_NETPLAY wins
-"netplay.fields" = "0xA+56,0x4B+11,0x5B+98,0xC6+82,0x12C+28,0x14C+52,0x184+40,0x274+56,0x2B0+14,0x2D8+10,0x2E8+8,0x2F8+18"
+"netplay.fields" = "0x2+1,0xA+56,0x4B+11,0x5B+98,0xC6+82,0x12C+28,0x14C+52,0x184+40,0x274+56,0x2B0+14,0x2D8+10,0x2E8+8,0x2F8+18"
 "netplay.match_input" = "relay"       # or "none"
 "netplay.remote" = "overwrite"        # or "skip"
 "netplay.view" = "own"                # or "split"
@@ -199,6 +199,11 @@ In your settings file, under `[mods]` (quote the keys):
   changed only a few times between small values is logged with its
   frame=value changes, and the frames of the button presses, to find the
   VS mode screen.
+- A character's state (+2) is sent with its fields but taken only when it
+  changes on the owner's machine: a hit there puts the character in its
+  hurt state on every machine, so the scream and the blink play for the
+  one who hit too (the game runs a state's entry on the change, +3 holding
+  the state before). hit: lines log what a player character's hit changed.
 - No pause online: in a match's round (VS phases up to 7) START reads
   released on every port (netplay_pad_set_no_start); the title's pause
   would stop one machine's world alone. From the shop (phase 8) on it
