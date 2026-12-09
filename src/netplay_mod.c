@@ -2400,7 +2400,10 @@ static void item_calls_log(void)
 #define MS_CHANGES   8
 #define MS_EVENTS    40000
 #define MS_PRESSES   96
-#define MS_LINES     400
+#define MS_LINES     2000
+/* Render and model data, which fills the log with noise. */
+#define MS_SKIP_LO   0x00880000u
+#define MS_SKIP_HI   0x009A0000u
 #define TITLE_STATE  0x005EB620u
 #define TITLE_VS     20u
 
@@ -2428,7 +2431,8 @@ static void menu_scan_report(void)
         uint32_t w = s_ms_ev[e].word;
         int o, first = 1;
 
-        if (s_ms_n[w] == 0 || s_ms_n[w] > MS_CHANGES)
+        if (s_ms_n[w] == 0 || s_ms_n[w] > MS_CHANGES
+            || (MS_LO + 4 * w >= MS_SKIP_LO && MS_LO + 4 * w < MS_SKIP_HI))
             continue;
         o = snprintf(line, sizeof line, "menu: %08X:", MS_LO + 4 * w);
         for (int k = e; k < s_ms_nev && o < (int)sizeof line - 24; k++)
