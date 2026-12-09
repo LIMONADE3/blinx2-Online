@@ -2576,6 +2576,44 @@ static void spawn_watch(void)
         spawn_log(d == 15 ? "+15" : d == 60 ? "+60" : "+180");
 }
 
+/* The hit diagnostic: once a frame (after the received state is written),
+ * when a player character's hp (+0x6C, int16) drops, the bytes of that
+ * character that changed since the last frame are logged as a hit: line,
+ * own (the hit as the game makes it: hit-stun, blink, voice) or another
+ * machine's (what arrived), to find what the sync leaves out. */
+static uint8_t s_hit_snap[NP_PORTS][NP_ENTITY];
+static int s_hit_have[NP_PORTS], s_hit_lines;
+
+static void hit_watch(void)
+{
+    if (!s_in_match || np_role() == NP_OFF) {
+        memset(s_hit_have, 0, sizeof s_hit_have);
+        return;
+    }
+    for (int k = 0; k < n_players() && k < NP_PORTS; k++) {
+        int e = k * NP_MEMBERS;
+        const uint8_t *now = at(ent_va(e));
+        int16_t hp_was, hp_now;
+
+        memcpy(&hp_was, s_hit_snap[k] + 0x6C, 2);
+        memcpy(&hp_now, now + 0x6C, 2);
+        if (s_hit_have[k] && hp_now < hp_was && s_hit_lines < 40) {
+            char line[1400];
+            int o = snprintf(line, sizeof line, "hit: frame %u entity %d %s hp %d -> %d; changed (off:was>now):",
+                             s_frame, e, own_entity(e) ? "own" : "another machine's", hp_was, hp_now);
+
+            for (uint32_t i = 0; i < NP_ENTITY && o < (int)sizeof line - 16; i++)
+                if (now[i] != s_hit_snap[k][i])
+                    o += snprintf(line + o, sizeof line - (size_t)o, " %X:%02X>%02X", i, s_hit_snap[k][i],
+                                  now[i]);
+            s_api->log(&s_mod, "%s", line);
+            s_hit_lines++;
+        }
+        memcpy(s_hit_snap[k], now, NP_ENTITY);
+        s_hit_have[k] = 1;
+    }
+}
+
 static void on_frame(void *user)
 {
     char ev[96];
@@ -2615,6 +2653,7 @@ static void on_frame(void *user)
         watch_vs(team);
     menu_scan();
     spawn_watch();
+    hit_watch();
     /* No pause online: START reads released in the round (VS phases up to
      * 7: the intro, the live round, its end); from the shop (8) on it
      * works. */
