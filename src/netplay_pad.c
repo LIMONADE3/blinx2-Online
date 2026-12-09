@@ -33,9 +33,7 @@ uint32_t netplay_pad_presses(void)
 }
 static volatile int s_match, s_relay;
 static int (*volatile s_host_only)(void);
-static volatile int s_pause_own, s_pause_req, s_start_latched;
-static int s_start_was;
-static volatile uint32_t s_ghost;   /* ports kept plugged, released */
+static volatile int s_no_start;
 
 #define PAD_START 0x10u     /* the first byte of the button word */
 
@@ -51,40 +49,22 @@ static int host_only(uint32_t port)
 
 int netplay_pad_active(void)
 {
-    return (np_role() != NP_OFF && np_my_port() >= 0) || s_ghost;
+    return np_role() != NP_OFF && np_my_port() >= 0;
 }
 
 int netplay_pad(uint32_t port, uint8_t raw[18], int connected)
 {
     int my;
 
-    if (port >= NP_PORTS)
+    if (port >= NP_PORTS || np_role() == NP_OFF)
         return connected;
-    my = np_role() == NP_OFF ? -1 : np_my_port();
-    if (my < 0) {
-        /* The session over in a match: its other ports stay plugged and
-         * released till the title has left the stage (an unplugged
-         * port there stops it at "reconnect the controller"). */
-        if (port != 0 && (s_ghost >> port & 1)) {
-            memset(raw, 0, NP_PAD_BYTES);
-            return 1;
-        }
+    my = np_my_port();
+    if (my < 0)
         return connected;
-    }
     /* The title reads port 0 every frame: the host is always there. */
     if (port == 0) {
-        /* The own pause: START never reaches the title (whose pause
-         * stops the world); a press asks netplay_mod.c for its menu. */
-        int start = raw[0] & PAD_START;
-
-        if (!start)
-            s_start_latched = 0;
-        if (s_pause_own) {
-            if (start && !s_start_was && !s_start_latched)
-                s_pause_req = 1;
+        if (s_no_start)
             raw[0] &= (uint8_t)~PAD_START;
-        }
-        s_start_was = start;
         memcpy(s_local, raw, NP_PAD_BYTES);
         np_send_pad(s_local);
     }
@@ -96,16 +76,13 @@ int netplay_pad(uint32_t port, uint8_t raw[18], int connected)
         count_presses(port, raw);
         return 1;
     }
-    if ((np_ports() | s_ghost) >> port & 1) {
-        if (!(np_ports() >> port & 1)) {    /* gone: a ghost */
-            memset(raw, 0, NP_PAD_BYTES);
-            count_presses(port, raw);
-            return 1;
-        }
+    if (np_ports() >> port & 1) {
         if ((s_match && !s_relay) || host_only(port))
             memset(raw, 0, NP_PAD_BYTES);
         else
             np_get_pad((int)port, raw);
+        if (s_no_start)
+            raw[0] &= (uint8_t)~PAD_START;
         count_presses(port, raw);
         return 1;
     }
@@ -116,20 +93,9 @@ int netplay_pad(uint32_t port, uint8_t raw[18], int connected)
 
 uint32_t netplay_pad_mask(uint32_t local_mask)
 {
-    if (np_role() == NP_OFF || np_my_port() < 0)
-        return s_ghost ? (local_mask | s_ghost) & 0xFu : local_mask;
-    return (np_ports() | s_ghost) & 0xFu;
-}
-
-void netplay_pad_set_ghost(uint32_t ports)
-{
-    s_ghost = ports & 0xFu;
-}
-
-void netplay_pad_latch_start(void)
-{
-    s_start_latched = 1;
-    s_pause_req = 0;
+    if (!netplay_pad_active())
+        return local_mask;
+    return np_ports() & 0xFu;
 }
 
 void netplay_pad_set_match(int in_match, int relay)
@@ -143,17 +109,7 @@ void netplay_pad_set_host_only(int (*fn)(void))
     s_host_only = fn;
 }
 
-void netplay_pad_set_own_pause(int on)
+void netplay_pad_set_no_start(int on)
 {
-    s_pause_own = on;
-    if (!on)
-        s_pause_req = 0;
-}
-
-int netplay_pad_take_pause(void)
-{
-    int r = s_pause_req;
-
-    s_pause_req = 0;
-    return r;
+    s_no_start = on;
 }

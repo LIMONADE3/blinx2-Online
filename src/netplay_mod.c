@@ -1050,7 +1050,6 @@ static void menu_closed(void)
 {
     typing(0);
     capture(0);
-    netplay_pad_latch_start();     /* a START still down opens no pause */
     s_api->log(&s_mod, "menu closed");
 }
 
@@ -1076,40 +1075,6 @@ static int session_start(int role, const char *addr)
     set_active(1);
     s_api->log(&s_mod, "%s from the menu", role == NP_HOST ? "hosting" : "joining");
     return 1;
-}
-
-/* Out of a VS match to the menus, the way the game's own pause does it
- * (sub_000649B0 at 0x65165, a VS match taking the 1 path): exit kind
- * 0xAE7A08 = 1, then sub_00016C20 (eax 1, the fade's centre 320, 240 on the
- * stack) starts the fade, which menu_pause_draw (0x17130, run only while
- * the pause flag is set) carries out: kind 1 in VS is its step 9. */
-#define VA_PAUSE_FLAG   0x00AE73B4u
-#define VA_EXIT_KIND    0x00AE7A08u
-#define VA_EXIT_FADE    0x00016C20u
-
-/* After a quit the match's ports stay plugged (netplay_pad_set_ghost)
- * till the title has left the stage: its state moved, the player updates
- * stopped for two seconds, or a minute. */
-static uint32_t s_ghost_ports, s_quit_frame, s_quit_title;
-static int s_quitting;
-
-static void vs_quit_to_menu(const char *why)
-{
-    uint32_t args[2] = { 0x43A00000u, 0x43700000u }, ret = 0;     /* 320.0f, 240.0f */
-    struct xbox_guest_args a = { 1, 0, 0, args, 2 };
-
-    if (s_api->version < 12 || !s_api->guest_call || !s_api->mem) {
-        s_api->log(&s_mod, "quit (%s): this toolkit has no guest call; the match goes on here", why);
-        return;
-    }
-    s_quitting = 1;
-    s_quit_frame = s_frame;
-    s_quit_title = rd32(0x005EB620u);
-    netplay_pad_set_ghost(s_ghost_ports);
-    XBOX_MOD_MEM32(s_api, VA_PAUSE_FLAG) = 1;
-    XBOX_MOD_MEM32(s_api, VA_EXIT_KIND) = 1;
-    s_api->guest_call(VA_EXIT_FADE, &a, &ret);
-    s_api->log(&s_mod, "quit (%s): out of the match to the menus", why);
 }
 
 static void session_end(const char *why)
@@ -1150,15 +1115,10 @@ static void run(int cmd)
     case NPUI_C_RESUME:
         menu_closed();
         break;
-    case NPUI_C_LEAVE: {
-        int was_in_match = s_in_match;
-
+    case NPUI_C_LEAVE:
         session_end("left from the menu");
         menu_closed();
-        if (was_in_match)
-            vs_quit_to_menu("left");
         break;
-    }
     }
 }
 
@@ -2604,38 +2564,10 @@ static void on_frame(void *user)
     if (s_on)
         watch_vs(team);
     menu_scan();
-    /* The pause, per player: in the round START opens this machine's
-     * session menu (Resume, Leave) instead of the title's pause, so the
-     * match runs on; the menu takes the pad, the own character stands. */
-    {
-        uint32_t ph = rd32(VA_VS_PHASE);
-        int own = s_in_match && np_role() != NP_OFF && (ph == VS_PHASE_LIVE || ph == VS_PHASE_END);
-
-        netplay_pad_set_own_pause(own);
-        if (own && netplay_pad_take_pause() && s_ui.screen == NPUI_CLOSED) {
-            s_api->log(&s_mod, "pause: the own menu, the match runs on");
-            menu_open(NPUI_SESSION);
-            s_key_held[4] = -1;         /* the START that opened it is no Choose */
-        }
-        if (s_ui.screen != NPUI_CLOSED)
-            netplay_pad_latch_start();
-    }
-    /* The match's ports, kept plugged if a player goes (see vs_quit_to_menu). */
-    if (s_in_match) {
-        s_ghost_ports |= np_ports() & 0xFu;
-        netplay_pad_set_ghost(s_ghost_ports);
-    } else if (s_quitting) {
-        if (rd32(0x005EB620u) != s_quit_title || s_frame - s_quit_frame > 3600
-            || (s_frame - s_quit_frame > 180 && s_frame - s_updates_frame > 120)) {
-            s_quitting = 0;
-            s_ghost_ports = 0;
-            netplay_pad_set_ghost(0);
-            s_api->log(&s_mod, "quit: the stage is left; the gone players' ports unplugged");
-        }
-    } else if (s_ghost_ports) {
-        s_ghost_ports = 0;
-        netplay_pad_set_ghost(0);
-    }
+    /* No pause online: START reads released in the round (VS phases up to
+     * 7: the intro, the live round, its end); from the shop (8) on it
+     * works. */
+    netplay_pad_set_no_start(s_in_match && np_role() != NP_OFF && rd32(VA_VS_PHASE) < 8u);
     if (s_ui.screen != NPUI_CLOSED) {
         struct npui_view v;
         int key;
@@ -2671,23 +2603,6 @@ static void on_frame(void *user)
      * (half a second without player updates) ends what the setup began. */
     if (s_frame - s_updates_frame > 30)
         s_stage_seen = 0;
-    /* The other player gone in a match (their leave, a lost link): this
-     * one goes to the menus too, the session over. */
-    if (s_in_match && (np_role() == NP_OFF || my < 0 || __builtin_popcount(np_ports() & 0xFu) < 2)) {
-        if (s_ui.screen != NPUI_CLOSED) {
-            npui_open(&s_ui, NPUI_CLOSED);
-            menu_closed();
-        }
-        if (np_role() == NP_OFF) {      /* the link ended it already */
-            view_restore("the other player left");
-            netplay_pad_set_match(0, 0);
-            s_in_match = 0;
-        } else {
-            session_end("the other player left");
-        }
-        vs_quit_to_menu("the other player left");
-        return;
-    }
     match = my >= 0 && (team & 0xFFu) == TEAM_MODE_VS && s_stage_seen
             && s_frame - s_updates_frame <= 2;
     if (match != s_in_match) {

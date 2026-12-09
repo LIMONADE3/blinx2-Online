@@ -51,20 +51,9 @@ void netplay_pad_set_match(int in_match, int relay);
  * Called at each pad read, under the pad lock. NULL: none. */
 void netplay_pad_set_host_only(int (*fn)(void));
 
-/* netplay_mod.c: on in an online VS round. START is then taken out of the
- * local pad (the title's pause would stop this machine's world alone);
- * netplay_pad_take_pause() returns 1 once for each press, for the mod's
- * own pause menu. */
-void netplay_pad_set_own_pause(int on);
-int netplay_pad_take_pause(void);
-
-/* netplay_mod.c: a START down now (the menu's) asks for no pause until it
- * has been seen released. */
-void netplay_pad_latch_start(void);
-
-/* netplay_mod.c: ports kept plugged (reading released) when their player
- * is gone, the session even over: the match's ports, till the title has
- * left the stage. 0: none. */
-void netplay_pad_set_ghost(uint32_t ports);
+/* netplay_mod.c: on in an online VS round (not the shop or the results):
+ * START reads released on every port, so nobody opens the pause, which
+ * stops one machine's world alone. */
+void netplay_pad_set_no_start(int on);
 
 #endif
