@@ -46,4 +46,9 @@ uint32_t netplay_pad_presses(void);
  * keep their pads during it. */
 void netplay_pad_set_match(int in_match, int relay);
 
+/* netplay_mod.c: fn() non-zero while the title is on a screen only the
+ * host drives (the VS mode screen); every other port then reads released.
+ * Called at each pad read, under the pad lock. NULL: none. */
+void netplay_pad_set_host_only(int (*fn)(void));
+
 #endif

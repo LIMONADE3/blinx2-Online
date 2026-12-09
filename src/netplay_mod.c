@@ -2392,6 +2392,20 @@ static void item_calls_log(void)
  * changes (frame=value) are logged as menu: lines, with the frames of the
  * button presses, to find the VS mode screen (made the host's alone). */
 #include <stdlib.h>
+
+/* The VS mode screen (after character select): the VS menu's step,
+ * 0xEB9E88 (the menu block's most used word), is 2 while it is up (title
+ * state 20); its cursor is 0xEB9E94 (two choices). Found with the menu
+ * scan: 1 then 2 as the screen opens, 1 then 0 when it is confirmed, and
+ * never 2 in character or stage select. Only the host drives it. */
+#define VA_VS_MENU_STEP  0x00EB9E88u
+#define VS_STEP_MODE     2u
+
+static int vs_mode_screen(void)
+{
+    return s_api && s_api->mem && np_role() != NP_OFF && !s_in_match
+        && rd32(0x005EB620u) == 20u && rd32(VA_VS_MENU_STEP) == VS_STEP_MODE;
+}
 #define MS_LO        0x003E14C0u    /* .data */
 #define MS_HI        0x0103DB3Cu
 #define MS_WORDS     ((MS_HI - MS_LO) / 4)
@@ -2780,6 +2794,7 @@ static int init(const struct xbox_mod_api *api)
     if (!api->hook(VA_ITEM_FREE, item_free_pre, NULL, 0, NULL))
         api->log(&s_mod, "no hook on the item free: no free: lines");
     api->on_enable(on_enable, NULL);
+    netplay_pad_set_host_only(vs_mode_screen);
     s_act_menu = api->control_action(&k_desc, CTL_MENU);
     if (trace[0]) {
         s_trace = fopen(trace, "w");

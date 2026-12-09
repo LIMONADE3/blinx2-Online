@@ -199,6 +199,10 @@ In your settings file, under `[mods]` (quote the keys):
   changed only a few times between small values is logged with its
   frame=value changes, and the frames of the button presses, to find the
   VS mode screen.
+- The VS mode screen (after character select) is the host's alone: while
+  the title is in its VS menu (state 20) and the menu's step 0xEB9E88 is 2,
+  every port but the host's reads released (netplay_pad_set_host_only,
+  asked at each pad read). Its cursor is 0xEB9E94.
 - The gun fire's new projectiles are all sent: a gun's bullets (type 0x25,
   spawned at 0x1A0346), the random item (0x1A07D1) and two more (0x1A0BA6,
   0x1A1BC9).
