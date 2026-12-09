@@ -1,5 +1,5 @@
 /*
- * netplay_net.h - the online VS mode's session: a TCP star (the host is
+ * netplay_net.h - the online VS mode's session: a UDP star on ENet (the host is
  * port 0 and relays; clients get ports 1..3), run on its own thread, with
  * the latest pad and player state of every port kept for the game's
  * thread. The wire format is netplay_proto.h.
@@ -19,7 +19,7 @@ enum np_role { NP_OFF = 0, NP_HOST = 1, NP_JOIN = 2 };
 struct np_config {
     int role;                   /* enum np_role */
     char addr[128];             /* NP_JOIN: the host's name or address */
-    uint16_t port;              /* TCP port; 0 for NP_DEFAULT_PORT */
+    uint16_t port;              /* UDP port; 0 for NP_DEFAULT_PORT */
     char name[NP_NAME];         /* shown to the others */
 };
 

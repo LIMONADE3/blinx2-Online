@@ -12,10 +12,13 @@
  * character's animation.
  *
  * Topology: a star. The host is port 0 and listens; up to three clients
- * connect over TCP and get ports 1..3. The host relays every client's
- * PAD and STATE to the other clients.
+ * connect over UDP (ENet, src/enet) and get ports 1..3. The host relays
+ * every client's PAD and STATE to the other clients.
  *
- * A message on the stream: u16 length (of what follows), u8 type, payload.
+ * A message is one ENet packet: u8 type, payload (netplay_net.c: STATE,
+ * MATCH and STATUS unreliable, each on its own channel; the rest reliable
+ * and in order on one). np_msg/np_reader's framing, u16 length (of what
+ * follows), u8 type, payload, is what the TCP transport used.
  * Little-endian throughout.
  */
 #ifndef CAT_NETPLAY_PROTO_H
@@ -25,7 +28,7 @@
 #include <stdint.h>
 
 #define NP_MAGIC        0x4E325842u     /* "BX2N" */
-#define NP_VERSION      8u
+#define NP_VERSION      9u
 #define NP_PORTS        4
 #define NP_PAD_BYTES    18              /* the title's XINPUT_GAMEPAD packing */
 #define NP_NAME         16

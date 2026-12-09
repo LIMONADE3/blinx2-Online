@@ -1,5 +1,5 @@
 /*
- * netplay_mod.h - the online VS mode, milestone 1: lobbies over TCP and
+ * netplay_mod.h - the online VS mode, milestone 1: lobbies over UDP (ENet) and
  * client-authoritative movement (docs/netplay.md).
  *
  * Without the layer, or with a toolkit before mod API v7, netplay_mod is

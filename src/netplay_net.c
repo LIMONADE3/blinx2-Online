@@ -1,47 +1,30 @@
 /*
  * netplay_net.c - see netplay_net.h.
  *
- * One thread owns the sockets. The game's thread only touches the shared
- * table and the links' send buffers, under one lock; the thread flushes
- * those buffers and reads, with a 5 ms select so a send waits at most that.
- * A link whose buffer fills (the peer stopped reading) drops messages
- * rather than stall the game; pads and states are latest-wins, so a drop
- * only costs a frame.
+ * One thread owns the ENet host (src/enet: one UDP socket). The game's
+ * thread only touches the shared table and queues packets, under one lock;
+ * the thread services the host under that lock and waits up to 2 ms for a
+ * datagram between turns, so a send waits at most that.
+ *
+ * Channels: everything that must arrive, in its order (the handshake,
+ * pads, item events, the start), goes reliable on one channel, so their
+ * order is the order they were sent, as it was on TCP. The snapshots
+ * (a team's state, the host's match block, a player's status) are
+ * latest-wins and sent again every frame or so: each has its own
+ * unreliable channel, where a lost one is not resent and holds nothing
+ * up, and an older one arriving after a newer is dropped.
  */
-#if !defined(_WIN32) && !defined(_DEFAULT_SOURCE)
-#  define _DEFAULT_SOURCE 1     /* getaddrinfo, nanosleep, strnlen under -std=c11 */
-#endif
 #ifdef _WIN32
 #  ifndef WIN32_LEAN_AND_MEAN
 #    define WIN32_LEAN_AND_MEAN
 #  endif
-#  include <winsock2.h>
-#  include <ws2tcpip.h>
+#endif
+#include <enet/enet.h>
+#ifdef _WIN32
 #  include <windows.h>
-typedef SOCKET np_sock;
-#  define NP_BAD_SOCK INVALID_SOCKET
-#  define np_close closesocket
-#  define np_errno() WSAGetLastError()
-#  define np_blocked(e) ((e) == WSAEWOULDBLOCK || (e) == WSAEINPROGRESS)
-#  define np_would_block() np_blocked(np_errno())
 #else
-#  include <arpa/inet.h>
-#  include <errno.h>
-#  include <fcntl.h>
-#  include <netdb.h>
-#  include <netinet/in.h>
-#  include <netinet/tcp.h>
 #  include <pthread.h>
-#  include <sys/select.h>
-#  include <sys/socket.h>
 #  include <time.h>
-#  include <unistd.h>
-typedef int np_sock;
-#  define NP_BAD_SOCK (-1)
-#  define np_close close
-#  define np_errno() errno
-#  define np_blocked(e) ((e) == EAGAIN || (e) == EWOULDBLOCK || (e) == EINPROGRESS)
-#  define np_would_block() np_blocked(np_errno())
 #endif
 
 #include <stdarg.h>
@@ -66,7 +49,6 @@ static void lock(void) { InitOnceExecuteOnce(&s_once, init_cs, NULL, NULL); Ente
 static void unlock(void) { LeaveCriticalSection(&s_cs); }
 static HANDLE s_thread;
 static void sleep_ms(int ms) { Sleep((DWORD)ms); }
-static void set_nonblock(np_sock s) { u_long one = 1; ioctlsocket(s, FIONBIO, &one); }
 #else
 static pthread_mutex_t s_mx = PTHREAD_MUTEX_INITIALIZER;
 static void lock(void) { pthread_mutex_lock(&s_mx); }
@@ -77,26 +59,23 @@ static void sleep_ms(int ms)
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
     nanosleep(&ts, NULL);
 }
-static void set_nonblock(np_sock s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL, 0) | O_NONBLOCK); }
 #endif
-
-static void set_nodelay(np_sock s)
-{
-    int one = 1;
-    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
-}
 
 /* ── state ─────────────────────────────────────────────────────────────── */
 
-#define OUT_CAP   131072
 #define MAX_LINKS 3
 #define EVENTS    8
 
+enum { CH_RELIABLE, CH_STATE, CH_MATCH, CH_STATUS, CH_COUNT };
+
+/* A peer silent this long is gone: ENet's own limits, in ms. A peer that
+ * leaves says so at once (NP_BYE, then ENet's disconnect). */
+#define PEER_TIMEOUT_MIN 5000u
+#define PEER_TIMEOUT_MAX 10000u
+
 struct link {
-    np_sock s;
-    struct np_reader rd;
-    uint8_t out[OUT_CAP];
-    size_t out_n;
+    ENetPeer *peer;             /* NULL: free */
+    int up;                     /* connected (a client's link: once ENet says so) */
     int port;                   /* host: the client's port, 0 before HELLO */
 };
 
@@ -132,13 +111,14 @@ static int s_ev_head, s_ev_n;
 
 static struct np_stats s_stats;
 
-/* Thread-owned, but the send buffers are filled under the lock too. */
-static np_sock s_listen = NP_BAD_SOCK;
+/* The thread's, and the game's under the lock. */
+static ENetHost *s_enet;
 static struct link s_links[MAX_LINKS];
 static int s_refused;           /* client: the host said no; stop retrying */
 static int s_go;                /* the host started: np_started */
 static uint32_t s_seed;         /* the host's seed, with the start */
 static int s_retry_after_loss;  /* client: the link dropped; wait before the next try */
+static int s_said_dialing;      /* client: "connecting to" said for this round of tries */
 
 static void event_locked(const char *fmt, ...)
 {
@@ -166,23 +146,38 @@ static void port_name(int port, char *out, size_t n)
 
 /* ── sending (under the lock) ──────────────────────────────────────────── */
 
+/* A packet is the type byte, then the payload. */
+static int send_to(ENetPeer *peer, uint8_t type, const void *payload, size_t n)
+{
+    int ch = CH_RELIABLE;
+    enet_uint32 flags = ENET_PACKET_FLAG_RELIABLE;
+    ENetPacket *pk;
+
+    if (type == NP_STATE || type == NP_MATCH || type == NP_STATUS) {
+        ch = type == NP_STATE ? CH_STATE : type == NP_MATCH ? CH_MATCH : CH_STATUS;
+        flags = ENET_PACKET_FLAG_UNRELIABLE_FRAGMENT;   /* past the MTU too: never resent */
+    }
+    pk = enet_packet_create(NULL, n + 1, flags);
+    if (!pk)
+        return 0;
+    pk->data[0] = type;
+    if (n)
+        memcpy(pk->data + 1, payload, n);
+    if (enet_peer_send(peer, (enet_uint8)ch, pk) < 0) {
+        enet_packet_destroy(pk);
+        return 0;
+    }
+    return 1;
+}
+
 static void queue_on(struct link *l, uint8_t type, const void *payload, size_t n)
 {
-    uint8_t msg[NP_MAX_MSG + 3];
-    size_t m;
-
-    if (l->s == NP_BAD_SOCK)
+    if (!l->peer || !l->up)
         return;
-    m = np_msg(type, payload, n, msg, sizeof msg);
-    if (!m)
-        return;
-    if (OUT_CAP - l->out_n < m) {
+    if (send_to(l->peer, type, payload, n))
+        s_stats.sent++;
+    else
         s_stats.dropped++;
-        return;
-    }
-    memcpy(l->out + l->out_n, msg, m);
-    l->out_n += m;
-    s_stats.sent++;
 }
 
 /* Every link that holds a player, but `except`'s. */
@@ -190,7 +185,7 @@ static void queue_all(uint8_t type, const void *payload, size_t n, const struct 
 {
     for (int i = 0; i < MAX_LINKS; i++) {
         struct link *l = &s_links[i];
-        if (l == except || l->s == NP_BAD_SOCK)
+        if (l == except || !l->peer)
             continue;
         if (s_cfg.role == NP_HOST && l->port <= 0)
             continue;
@@ -481,16 +476,19 @@ static void forget_port_locked(int port)
     s_status_n[port] = 0;
 }
 
+/* Frees the link and lets its peer go (ENet's disconnect: nothing when
+ * the peer is gone already). */
 static void close_link_locked(struct link *l, const char *why)
 {
     char nm[NP_NAME];
+    int was_up = l->up;
 
-    if (l->s == NP_BAD_SOCK)
+    if (!l->peer)
         return;
-    np_close(l->s);
-    l->s = NP_BAD_SOCK;
-    l->out_n = 0;
-    memset(&l->rd, 0, sizeof l->rd);
+    l->peer->data = NULL;
+    enet_peer_disconnect(l->peer, 0);
+    l->peer = NULL;
+    l->up = 0;
     if (s_cfg.role == NP_HOST) {
         if (l->port <= 0)
             event_locked("a connection closed before it joined: %s", why);
@@ -500,15 +498,29 @@ static void close_link_locked(struct link *l, const char *why)
             forget_port_locked(l->port);
             roster_locked();
         }
+    } else if (!was_up) {
+        s_retry_after_loss = 1;     /* no answer yet: try again, quietly */
     } else {
         event_locked("lost the host: %s", why);
         s_retry_after_loss = 1;
+        s_said_dialing = 0;
         s_go = 0;
         s_my_port = -1;
         s_mask = 0;
         for (int p = 0; p < NP_PORTS; p++)
             forget_port_locked(p);
     }
+    l->port = 0;
+}
+
+/* The host's no: the reason, then ENet's disconnect once it is sent. */
+static void refuse_link_locked(struct link *l, uint8_t reason)
+{
+    queue_on(l, NP_REFUSE, &reason, 1);
+    l->peer->data = NULL;
+    enet_peer_disconnect_later(l->peer, 0);
+    l->peer = NULL;
+    l->up = 0;
     l->port = 0;
 }
 
@@ -520,23 +532,20 @@ static void host_message(struct link *l, uint8_t type, const uint8_t *p, size_t 
         int port = 0;
 
         if (n < 6 + NP_NAME || np_get32(p) != NP_MAGIC) {
-            reply[0] = NP_REFUSE_MAGIC;
-            queue_on(l, NP_REFUSE, reply, 1);
+            refuse_link_locked(l, NP_REFUSE_MAGIC);
             return;
         }
         if (np_get16(p + 4) != NP_VERSION) {
-            reply[0] = NP_REFUSE_VERSION;
-            queue_on(l, NP_REFUSE, reply, 1);
             event_locked("refused a player on protocol version %u (this build speaks %u)",
                          np_get16(p + 4), NP_VERSION);
+            refuse_link_locked(l, NP_REFUSE_VERSION);
             return;
         }
         if (l->port > 0)
             return;
         if (s_go) {
-            reply[0] = NP_REFUSE_STARTED;
-            queue_on(l, NP_REFUSE, reply, 1);
             event_locked("refused a player: the game already started");
+            refuse_link_locked(l, NP_REFUSE_STARTED);
             return;
         }
         for (int q = 1; q < NP_PORTS; q++)
@@ -545,9 +554,8 @@ static void host_message(struct link *l, uint8_t type, const uint8_t *p, size_t 
                 break;
             }
         if (!port) {
-            reply[0] = NP_REFUSE_FULL;
-            queue_on(l, NP_REFUSE, reply, 1);
             event_locked("refused a player: the lobby is full");
+            refuse_link_locked(l, NP_REFUSE_FULL);
             return;
         }
         l->port = port;
@@ -661,230 +669,6 @@ static void client_message(struct link *l, uint8_t type, const uint8_t *p, size_
 
 /* ── the thread ────────────────────────────────────────────────────────── */
 
-static void read_link(struct link *l)
-{
-    uint8_t buf[4096];
-    int got = (int)recv(l->s, (char *)buf, sizeof buf, 0);
-    /* The error is read before anything else runs: taking the lock may
-     * change the thread's last error on Windows. */
-    int err = got < 0 ? np_errno() : 0;
-
-    if (got < 0 && np_blocked(err))
-        return;
-    lock();
-    if (got <= 0) {
-        char why[48];
-        if (got == 0)
-            snprintf(why, sizeof why, "connection closed");
-        else
-            snprintf(why, sizeof why, "connection error %d", err);
-        close_link_locked(l, why);
-        unlock();
-        return;
-    }
-    for (size_t at = 0; at < (size_t)got && l->s != NP_BAD_SOCK;) {
-        uint8_t type;
-        const uint8_t *payload;
-        size_t len;
-
-        at += np_reader_feed(&l->rd, buf + at, (size_t)got - at);
-        if (l->rd.bad) {
-            close_link_locked(l, "bad data");
-            break;
-        }
-        while (l->s != NP_BAD_SOCK && np_reader_next(&l->rd, &type, &payload, &len)) {
-            s_stats.received++;
-            if (s_cfg.role == NP_HOST)
-                host_message(l, type, payload, len);
-            else
-                client_message(l, type, payload, len);
-        }
-    }
-    unlock();
-}
-
-static void flush_link(struct link *l)
-{
-    int put;
-
-    lock();
-    if (l->s == NP_BAD_SOCK || !l->out_n) {
-        unlock();
-        return;
-    }
-    put = (int)send(l->s, (const char *)l->out, (int)l->out_n, 0);
-    if (put > 0) {
-        memmove(l->out, l->out + put, l->out_n - (size_t)put);
-        l->out_n -= (size_t)put;
-    } else {
-        int err = np_errno();
-        if (!np_blocked(err)) {
-            char why[48];
-            snprintf(why, sizeof why, "send failed, error %d", err);
-            close_link_locked(l, why);
-        }
-    }
-    unlock();
-}
-
-static void accept_one(void)
-{
-    struct sockaddr_storage peer;
-    socklen_t plen = sizeof peer;
-    np_sock c = accept(s_listen, (struct sockaddr *)&peer, &plen);
-    char from[64] = "?";
-
-    if (c == NP_BAD_SOCK) {
-        int err = np_errno();
-        if (!np_blocked(err)) {
-            lock();
-            event_locked("accept failed, error %d", err);
-            unlock();
-        }
-        return;
-    }
-    if (peer.ss_family == AF_INET)
-        inet_ntop(AF_INET, &((struct sockaddr_in *)&peer)->sin_addr, from, sizeof from);
-    else if (peer.ss_family == AF_INET6)
-        inet_ntop(AF_INET6, &((struct sockaddr_in6 *)&peer)->sin6_addr, from, sizeof from);
-    lock();
-    event_locked("a player is connecting from %s", from);
-    unlock();
-    set_nonblock(c);
-    set_nodelay(c);
-    lock();
-    for (int i = 0; i < MAX_LINKS; i++)
-        if (s_links[i].s == NP_BAD_SOCK) {
-            memset(&s_links[i], 0, sizeof s_links[i]);
-            s_links[i].s = c;
-            unlock();
-            return;
-        }
-    event_locked("refused a player: the lobby is full");
-    unlock();
-    {
-        uint8_t msg[8], r = NP_REFUSE_FULL;
-        size_t m = np_msg(NP_REFUSE, &r, 1, msg, sizeof msg);
-        send(c, (const char *)msg, (int)m, 0);
-    }
-    np_close(c);
-}
-
-static void set_port_alone(np_sock s)
-{
-    int one = 1;
-
-#ifdef _WIN32
-    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
-#else
-    /* POSIX SO_REUSEADDR only lets a restarted host rebind past TIME_WAIT;
-     * it never shares a port a listener holds. */
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, sizeof one);
-#endif
-}
-
-static int open_listen(void)
-{
-    struct sockaddr_in6 a6;
-    int zero = 0;
-    np_sock s = socket(AF_INET6, SOCK_STREAM, 0);
-
-    /* Dual-stack where there is IPv6, else IPv4 alone. The port is this
-     * process's alone: on Windows SO_REUSEADDR would let the bind share a
-     * port another program holds (which then takes the joins), so there it
-     * is SO_EXCLUSIVEADDRUSE, and a taken port fails the host at once. */
-    if (s != NP_BAD_SOCK) {
-        setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof zero);
-        set_port_alone(s);
-        memset(&a6, 0, sizeof a6);
-        a6.sin6_family = AF_INET6;
-        a6.sin6_port = htons(s_cfg.port);
-        if (bind(s, (struct sockaddr *)&a6, sizeof a6) == 0 && listen(s, 4) == 0) {
-            s_listen = s;
-            set_nonblock(s);
-            return 1;
-        }
-        np_close(s);
-    }
-    s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s == NP_BAD_SOCK)
-        return 0;
-    {
-        struct sockaddr_in a;
-        set_port_alone(s);
-        memset(&a, 0, sizeof a);
-        a.sin_family = AF_INET;
-        a.sin_addr.s_addr = htonl(INADDR_ANY);
-        a.sin_port = htons(s_cfg.port);
-        if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 || listen(s, 4) != 0) {
-            np_close(s);
-            return 0;
-        }
-    }
-    s_listen = s;
-    set_nonblock(s);
-    return 1;
-}
-
-/* Connects without blocking: each address gets up to 5 seconds, checked
- * every 250 ms so np_stop is never kept waiting. */
-static np_sock dial(void)
-{
-    struct addrinfo hints, *res = NULL, *ai;
-    char port[8];
-    np_sock s = NP_BAD_SOCK;
-
-    memset(&hints, 0, sizeof hints);
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    snprintf(port, sizeof port, "%u", s_cfg.port);
-    if (getaddrinfo(s_cfg.addr, port, &hints, &res) != 0)
-        return NP_BAD_SOCK;
-    for (ai = res; ai && !s_stop; ai = ai->ai_next) {
-        int done = 0;
-
-        s = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
-        if (s == NP_BAD_SOCK)
-            continue;
-        set_nonblock(s);
-        if (connect(s, ai->ai_addr, (int)ai->ai_addrlen) == 0) {
-            done = 1;
-        } else if (np_would_block()
-#ifdef _WIN32
-                   || WSAGetLastError() == WSAEINPROGRESS
-#endif
-                   ) {
-            for (int waited = 0; waited < 5000 && !s_stop && !done; waited += 250) {
-                fd_set wr, ex;
-                struct timeval tv = { 0, 250000 };
-                int err = 0;
-                socklen_t len = sizeof err;
-
-                FD_ZERO(&wr);
-                FD_ZERO(&ex);
-                FD_SET(s, &wr);
-                FD_SET(s, &ex);
-                if (select((int)s + 1, NULL, &wr, &ex, &tv) <= 0)
-                    continue;
-                if (FD_ISSET(s, &ex))
-                    break;
-                if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &len) == 0 && err == 0)
-                    done = 1;
-                else
-                    break;
-            }
-        }
-        if (done)
-            break;
-        np_close(s);
-        s = NP_BAD_SOCK;
-    }
-    freeaddrinfo(res);
-    if (s != NP_BAD_SOCK)
-        set_nodelay(s);
-    return s;
-}
-
 static void say_hello(struct link *l)
 {
     uint8_t p[6 + NP_NAME];
@@ -896,102 +680,177 @@ static void say_hello(struct link *l)
     queue_on(l, NP_HELLO, p, sizeof p);
 }
 
+static void on_connect_locked(ENetPeer *peer)
+{
+    char from[64] = "?";
+
+    enet_peer_timeout(peer, 0, PEER_TIMEOUT_MIN, PEER_TIMEOUT_MAX);
+    if (s_cfg.role != NP_HOST) {
+        struct link *l = peer->data;
+        if (!l)
+            return;
+        l->up = 1;
+        s_said_dialing = 0;
+        event_locked("connected to %s:%u, waiting for the host", s_cfg.addr, s_cfg.port);
+        say_hello(l);
+        return;
+    }
+    enet_address_get_host_ip(&peer->address, from, sizeof from);
+    event_locked("a player is connecting from %s", from);
+    for (int i = 0; i < MAX_LINKS; i++)
+        if (!s_links[i].peer) {
+            memset(&s_links[i], 0, sizeof s_links[i]);
+            s_links[i].peer = peer;
+            s_links[i].up = 1;
+            peer->data = &s_links[i];
+            return;
+        }
+    {
+        uint8_t r = NP_REFUSE_FULL;
+        event_locked("refused a player: the lobby is full");
+        peer->data = NULL;
+        send_to(peer, NP_REFUSE, &r, 1);
+        enet_peer_disconnect_later(peer, 0);
+    }
+}
+
+static void on_receive_locked(ENetPeer *peer, const ENetPacket *pk)
+{
+    struct link *l = peer->data;
+
+    if (!l || !l->peer || pk->dataLength < 1)
+        return;
+    s_stats.received++;
+    if (s_cfg.role == NP_HOST)
+        host_message(l, pk->data[0], pk->data + 1, pk->dataLength - 1);
+    else
+        client_message(l, pk->data[0], pk->data + 1, pk->dataLength - 1);
+}
+
+static void service_locked(void)
+{
+    ENetEvent ev;
+
+    while (s_enet && enet_host_service(s_enet, &ev, 0) > 0) {
+        if (ev.type == ENET_EVENT_TYPE_CONNECT) {
+            on_connect_locked(ev.peer);
+        } else if (ev.type == ENET_EVENT_TYPE_RECEIVE) {
+            on_receive_locked(ev.peer, ev.packet);
+            enet_packet_destroy(ev.packet);
+        } else if (ev.type == ENET_EVENT_TYPE_DISCONNECT) {
+            struct link *l = ev.peer->data;
+            if (l)
+                close_link_locked(l, l->up ? "the connection dropped" : "no answer");
+        }
+    }
+    if (s_enet)
+        enet_host_flush(s_enet);
+}
+
+/* Client: a try at the host. The name is looked up outside the lock. */
+static void dial(void)
+{
+    ENetAddress a;
+    ENetPeer *peer;
+
+    if (!s_said_dialing) {
+        lock();
+        event_locked("connecting to %s:%u", s_cfg.addr, s_cfg.port);
+        s_said_dialing = 1;
+        unlock();
+    }
+    memset(&a, 0, sizeof a);
+    if (enet_address_set_host(&a, s_cfg.addr) != 0) {
+        lock();
+        event_locked("cannot find %s (an IPv4 address or name)", s_cfg.addr);
+        s_retry_after_loss = 1;
+        unlock();
+        return;
+    }
+    a.port = s_cfg.port;
+    lock();
+    peer = enet_host_connect(s_enet, &a, CH_COUNT, NP_MAGIC);
+    if (peer) {
+        memset(&s_links[0], 0, sizeof s_links[0]);
+        s_links[0].peer = peer;
+        peer->data = &s_links[0];
+        /* An unanswered try gives up after about 5 seconds. */
+        enet_peer_timeout(peer, 0, PEER_TIMEOUT_MIN, PEER_TIMEOUT_MIN);
+    } else {
+        s_retry_after_loss = 1;
+    }
+    unlock();
+}
+
+static int any_peer_left(void)
+{
+    for (size_t i = 0; i < s_enet->peerCount; i++)
+        if (s_enet->peers[i].state != ENET_PEER_STATE_DISCONNECTED)
+            return 1;
+    return 0;
+}
+
 static void loop(void)
 {
-    int retry_ms = 0, said_dialing = 0;
+    int retry_ms = 0;
 
     while (!s_stop) {
-        fd_set rd, wr;
-        struct timeval tv = { 0, 5000 };
-        np_sock top = 0;
-        int any = 0;
+        if (s_cfg.role == NP_JOIN && !s_links[0].peer) {
+            int refused;
 
-        if (s_cfg.role == NP_JOIN && s_links[0].s == NP_BAD_SOCK) {
-            np_sock c;
-
+            lock();
             if (s_retry_after_loss) {
                 s_retry_after_loss = 0;
                 retry_ms = 2000;
             }
-            if (s_refused || retry_ms > 0) {
+            refused = s_refused;
+            unlock();
+            if (refused || retry_ms > 0) {
+                lock();
+                service_locked();       /* a refusal's disconnect still goes out */
+                unlock();
                 sleep_ms(50);
                 retry_ms -= 50;
                 continue;
             }
-            if (!said_dialing) {
-                lock();
-                event_locked("connecting to %s:%u", s_cfg.addr, s_cfg.port);
-                unlock();
-                said_dialing = 1;
-            }
-            c = dial();
-            if (c == NP_BAD_SOCK) {
-                retry_ms = 2000;
-                continue;
-            }
-            lock();
-            memset(&s_links[0], 0, sizeof s_links[0]);
-            s_links[0].s = c;
-            event_locked("connected to %s:%u, waiting for the host", s_cfg.addr, s_cfg.port);
-            say_hello(&s_links[0]);
-            unlock();
-            said_dialing = 0;
-        }
-
-        FD_ZERO(&rd);
-        FD_ZERO(&wr);
-        if (s_listen != NP_BAD_SOCK) {
-            FD_SET(s_listen, &rd);
-            top = s_listen;
-            any = 1;
+            dial();
         }
         lock();
-        for (int i = 0; i < MAX_LINKS; i++) {
-            struct link *l = &s_links[i];
-            if (l->s == NP_BAD_SOCK)
-                continue;
-            FD_SET(l->s, &rd);
-            if (l->out_n)
-                FD_SET(l->s, &wr);
-            if (l->s > top)
-                top = l->s;
-            any = 1;
-        }
+        service_locked();
         unlock();
-        if (!any) {
-            sleep_ms(5);
-            continue;
-        }
-        if (select((int)top + 1, &rd, &wr, NULL, &tv) < 0) {
-            sleep_ms(5);
-            continue;
-        }
-        if (s_listen != NP_BAD_SOCK && FD_ISSET(s_listen, &rd))
-            accept_one();
-        for (int i = 0; i < MAX_LINKS; i++) {
-            struct link *l = &s_links[i];
-            if (l->s != NP_BAD_SOCK && FD_ISSET(l->s, &rd))
-                read_link(l);
-            if (l->s != NP_BAD_SOCK)
-                flush_link(l);  /* also what select did not flag: new data since */
+        {
+            enet_uint32 wait = ENET_SOCKET_WAIT_RECEIVE;
+            enet_socket_wait(s_enet->socket, &wait, 2);
         }
     }
 
-    /* Goodbye, best effort. */
+    /* Goodbye: NP_BYE, then ENet's disconnect, given up to 200 ms to go. */
     lock();
     for (int i = 0; i < MAX_LINKS; i++) {
         struct link *l = &s_links[i];
-        if (l->s == NP_BAD_SOCK)
+        if (!l->peer)
             continue;
         queue_on(l, NP_BYE, NULL, 0);
-        send(l->s, (const char *)l->out, (int)l->out_n, 0);
-        np_close(l->s);
-        l->s = NP_BAD_SOCK;
+        l->peer->data = NULL;
+        enet_peer_disconnect_later(l->peer, 0);
+        l->peer = NULL;
+        l->up = 0;
     }
-    if (s_listen != NP_BAD_SOCK) {
-        np_close(s_listen);
-        s_listen = NP_BAD_SOCK;
+    enet_host_flush(s_enet);
+    unlock();
+    for (int waited = 0; waited < 200; waited += 10) {
+        int left;
+        lock();
+        service_locked();
+        left = any_peer_left();
+        unlock();
+        if (!left)
+            break;
+        sleep_ms(10);
     }
+    lock();
+    enet_host_destroy(s_enet);
+    s_enet = NULL;
     unlock();
 }
 
@@ -1072,15 +931,12 @@ bad:
 
 int np_start(const struct np_config *cfg)
 {
+    ENetAddress a;
+
     if (s_running || cfg->role == NP_OFF)
         return 0;
-#ifdef _WIN32
-    {
-        WSADATA w;
-        if (WSAStartup(MAKEWORD(2, 2), &w) != 0)
-            return 0;
-    }
-#endif
+    if (enet_initialize() != 0)
+        return 0;
     lock();
     s_cfg = *cfg;
     if (!s_cfg.port)
@@ -1088,6 +944,8 @@ int np_start(const struct np_config *cfg)
     s_cfg.name[NP_NAME - 1] = '\0';
     s_stop = 0;
     s_refused = 0;
+    s_retry_after_loss = 0;
+    s_said_dialing = 0;
     s_go = 0;
     s_seed = 0;
     s_mask = 0;
@@ -1101,36 +959,48 @@ int np_start(const struct np_config *cfg)
     s_items_head = s_items_n = 0;
     s_items_dropped = 0;
     memset(&s_stats, 0, sizeof s_stats);
-    for (int i = 0; i < MAX_LINKS; i++) {
-        memset(&s_links[i], 0, sizeof s_links[i]);
-        s_links[i].s = NP_BAD_SOCK;
-    }
-    unlock();
-    if (cfg->role == NP_HOST) {
-        if (!open_listen()) {
-            lock();
-            event_locked("cannot host on TCP port %u: another program uses it (or it is blocked);"
+    memset(s_links, 0, sizeof s_links);
+    /* The host's room is one past the lobby, so a fourth joiner hears it
+     * is full instead of no answer. */
+    memset(&a, 0, sizeof a);
+    a.host = ENET_HOST_ANY;
+    a.port = s_cfg.port;
+    s_enet = cfg->role == NP_HOST ? enet_host_create(&a, MAX_LINKS + 1, CH_COUNT, 0, 0)
+                                  : enet_host_create(NULL, 1, CH_COUNT, 0, 0);
+    if (!s_enet) {
+        if (cfg->role == NP_HOST)
+            event_locked("cannot host on UDP port %u: another program uses it (or it is blocked);"
                          " set another with netplay.port", s_cfg.port);
-            unlock();
-            return 0;
-        }
-        lock();
+        else
+            event_locked("cannot open a UDP socket");
+        unlock();
+        enet_deinitialize();
+        return 0;
+    }
+    enet_host_compress_with_range_coder(s_enet);
+    if (cfg->role == NP_HOST) {
         s_my_port = 0;
         s_mask = 1;
         memcpy(s_names[0], s_cfg.name, NP_NAME);
-        event_locked("hosting on TCP port %u", s_cfg.port);
-        unlock();
+        event_locked("hosting on UDP port %u", s_cfg.port);
     }
+    unlock();
     s_running = 1;
 #ifdef _WIN32
     s_thread = CreateThread(NULL, 0, thread_main, NULL, 0, NULL);
     if (!s_thread) {
         s_running = 0;
+        enet_host_destroy(s_enet);
+        s_enet = NULL;
+        enet_deinitialize();
         return 0;
     }
 #else
     if (pthread_create(&s_thread, NULL, thread_main, NULL) != 0) {
         s_running = 0;
+        enet_host_destroy(s_enet);
+        s_enet = NULL;
+        enet_deinitialize();
         return 0;
     }
 #endif
@@ -1153,4 +1023,5 @@ void np_stop(void)
     s_my_port = -1;
     s_mask = 0;
     unlock();
+    enet_deinitialize();
 }

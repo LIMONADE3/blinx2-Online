@@ -1,6 +1,6 @@
 # Online VS (netplay)
 
-Online lobbies for the VS mode, over TCP. **Milestone 3: teams, health,
+Online lobbies for the VS mode, over UDP (ENet). **Milestone 3: teams, health,
 loadout and items.** Each player's machine runs the game and owns its own
 team: its character and the three AI teammates (entities `4k` to `4k+3`).
 It sends where they are, their hp, the weapon in hand and its ammo, and
@@ -27,7 +27,7 @@ One player hosts, the others join. Everyone needs the same build.
    - **Join**: pick a saved host (below), the last address you joined, or
      **Enter an address**. The field starts with the last address (or
      the first saved host). Type the address on the keyboard (a name, an
-     IP, `address:port`, or `[IPv6]:port`), or paste it with Ctrl+V;
+     IP, or `address:port`), or paste it with Ctrl+V;
      Backspace erases, Enter joins, Esc goes back. The keyboard types
      there instead of driving player 1. On a pad: up and down pick the
      next character, right adds it, left erases, A joins. Then wait for
@@ -46,10 +46,19 @@ One player hosts, the others join. Everyone needs the same build.
 choice outside a session, **Resume** or **Leave the online game** in one.
 It also opens it when choosing VS did not (see below).
 
-The host listens on **TCP port 47250** (`"netplay.port"` changes it for
+The host listens on **UDP port 47250** (`"netplay.port"` changes it for
 hosting and for addresses typed without a port). Over the internet the
-host forwards that port on their router to their PC, and the others join
-the host's public address. Without port forwarding, a virtual LAN
+host forwards that UDP port on their router to their PC, and the others
+join the host's public address. Addresses are IPv4 (or a name that has
+one): ENet does not speak IPv6.
+
+The transport is ENet 1.3.18 (src/enet, MIT): one UDP socket, its packets
+range-coded. What must arrive (the join, the roster, the start, pads,
+item events) goes reliable, in the order it was sent, on one channel; the
+snapshots (a team's state, the host's match block, a player's status) go
+unreliable, each kind on its own channel, so a lost one is not resent and
+holds nothing up: the next frame's replaces it. A peer that goes silent
+for 5 to 10 seconds is dropped; one that leaves says so at once. Without port forwarding, a virtual LAN
 (Tailscale, ZeroTier) works: join the host's address on it.
 
 **Two copies on one PC** (to try it alone): host in one, join

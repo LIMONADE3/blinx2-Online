@@ -169,7 +169,20 @@ add_dependencies(${PROJECT_NAME} cat_config_default)
 
 # Link against the xboxrecomp umbrella target (all 6 runtime libraries)
 target_link_libraries(${PROJECT_NAME} PRIVATE xboxrecomp)
-# Online VS (src/netplay_net.c): Winsock on Windows, pthreads elsewhere.
+# Online VS (src/netplay_net.c) runs on ENet (src/enet, MIT), a static
+# library of its own so its code keeps its own warnings and defines; Winsock
+# and winmm (its clock) on Windows, pthreads elsewhere.
+add_library(enet STATIC
+    src/enet/callbacks.c src/enet/compress.c src/enet/host.c src/enet/list.c
+    src/enet/packet.c src/enet/peer.c src/enet/protocol.c src/enet/unix.c src/enet/win32.c)
+target_include_directories(enet PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src/enet/include)
+if(WIN32)
+    target_link_libraries(enet PUBLIC ws2_32 winmm)
+else()
+    target_compile_definitions(enet PRIVATE HAS_FCNTL=1 HAS_POLL=1 HAS_GETADDRINFO=1
+        HAS_GETNAMEINFO=1 HAS_INET_PTON=1 HAS_INET_NTOP=1 HAS_MSGHDR_FLAGS=1 HAS_SOCKLEN_T=1)
+endif()
+target_link_libraries(${PROJECT_NAME} PRIVATE enet)
 if(WIN32)
     target_link_libraries(${PROJECT_NAME} PRIVATE ws2_32)
 else()

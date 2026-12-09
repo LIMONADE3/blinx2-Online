@@ -37,7 +37,6 @@ SRC = os.path.join(ROOT, "src")
 
 CC = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 need_cc = pytest.mark.skipif(CC is None, reason="no C compiler on PATH")
-need_posix = pytest.mark.skipif(os.name == "nt", reason="the session test uses POSIX sockets")
 
 PROTO_DRIVER = r"""
 #include <stdio.h>
@@ -414,8 +413,39 @@ def _compile(driver, sources, out):
     cmd = [CC, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", SRC, c]
     cmd += [os.path.join(SRC, s) for s in sources]
     cmd += ["-o", out, "-lpthread"]
+    if "netplay_net.c" in sources:
+        cmd += ["-L", _enet_lib(d)]
+        cmd[cmd.index("-I") : cmd.index("-I")] = ["-I", os.path.join(SRC, "enet", "include")]
+        cmd += ["-lenet"] + (["-lws2_32", "-lwinmm"] if os.name == "nt" else [])
     r = subprocess.run(cmd, capture_output=True, text=True)
     assert r.returncode == 0, r.stderr
+
+
+ENET_SOURCES = ["callbacks", "compress", "host", "list", "packet", "peer", "protocol", "unix", "win32"]
+ENET_DEFINES = [] if os.name == "nt" else [
+    "-DHAS_FCNTL=1", "-DHAS_POLL=1", "-DHAS_GETADDRINFO=1", "-DHAS_GETNAMEINFO=1",
+    "-DHAS_INET_PTON=1", "-DHAS_INET_NTOP=1", "-DHAS_MSGHDR_FLAGS=1", "-DHAS_SOCKLEN_T=1"]
+
+
+def _enet_lib(d):
+    """ENet (src/enet) as libenet.a in d, built as CMakeLists.txt builds it:
+    its own flags, not the -Werror the netplay files are held to."""
+    lib = os.path.join(d, "libenet.a")
+    if os.path.exists(lib):
+        return d
+    objs = []
+    for n in ENET_SOURCES:
+        o = os.path.join(d, f"enet_{n}.o")
+        r = subprocess.run([CC, "-c", "-O1", "-w", *ENET_DEFINES,
+                            "-I", os.path.join(SRC, "enet", "include"),
+                            os.path.join(SRC, "enet", f"{n}.c"), "-o", o],
+                           capture_output=True, text=True)
+        assert r.returncode == 0, r.stderr
+        objs.append(o)
+    ar = shutil.which("llvm-ar") or shutil.which("ar") or "ar"
+    r = subprocess.run([ar, "rcs", lib, *objs], capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    return d
 
 
 @need_cc
@@ -428,7 +458,7 @@ def test_wire_format():
 
 
 def _free_port():
-    s = socket.socket()
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)       # the session is UDP
     s.bind(("127.0.0.1", 0))
     p = s.getsockname()[1]
     s.close()
@@ -436,7 +466,6 @@ def _free_port():
 
 
 @need_cc
-@need_posix
 def test_session_four_players_relay_and_refusal():
     with tempfile.TemporaryDirectory() as d:
         exe = os.path.join(d, "session")
@@ -487,7 +516,6 @@ def test_session_four_players_relay_and_refusal():
 
 
 @need_cc
-@need_posix
 def test_off_passes_through():
     """Outside a session the routing changes nothing."""
     driver = r"""
@@ -511,7 +539,6 @@ int main(void)
 
 
 @need_cc
-@need_posix
 def test_config_parse():
     driver = r"""
 #include <stdio.h>
@@ -552,7 +579,6 @@ int main(int argc, char **argv)
 
 
 @need_cc
-@need_posix
 def test_session_start_closes_the_lobby():
     """The host's start reaches the client (np_started), and a machine that
     comes after it is refused: the game already started."""
@@ -576,8 +602,86 @@ def test_session_start_closes_the_lobby():
     assert "refused a player: the game already started" in host_out, host_out
 
 
+def _lossy_proxy(listen_port, host_port, loss, stop):
+    """Forwards UDP between one client and the host on loopback, dropping
+    `loss` of the datagrams each way (seeded, so a run is repeatable)."""
+    import random
+    import threading
+
+    rng = random.Random(1234)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind(("127.0.0.1", listen_port))
+    up = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    up.bind(("127.0.0.1", 0))
+    sock.settimeout(0.05)
+    up.settimeout(0.05)
+    client = [None]
+    counts = {"passed": 0, "dropped": 0}
+
+    def pump(src, fwd):
+        while not stop.is_set():
+            try:
+                data, addr = src.recvfrom(65536)
+            except (socket.timeout, ConnectionResetError, OSError):
+                continue
+            if src is sock:
+                client[0] = addr
+            if rng.random() < loss:
+                counts["dropped"] += 1
+                continue
+            counts["passed"] += 1
+            if src is sock:
+                up.sendto(data, ("127.0.0.1", host_port))
+            elif client[0]:
+                sock.sendto(data, client[0])
+
+    threads = [threading.Thread(target=pump, args=(sock, None), daemon=True),
+               threading.Thread(target=pump, args=(up, None), daemon=True)]
+    for t in threads:
+        t.start()
+    return threads, counts
+
+
 @need_cc
-@need_posix
+def test_session_over_a_lossy_link():
+    """10% of the datagrams lost each way: what must arrive still does (the
+    join, the roster, the start and its seed, the pads), and the snapshots
+    keep coming, the latest one each time."""
+    import threading
+
+    with tempfile.TemporaryDirectory() as d:
+        exe = os.path.join(d, "session")
+        _compile(SESSION_DRIVER, ["netplay_proto.c", "netplay_net.c", "netplay_pad.c"], exe)
+        port, relay = _free_port(), _free_port()
+        stop = threading.Event()
+        threads, counts = _lossy_proxy(relay, port, 0.10, stop)
+        try:
+            host = subprocess.Popen([exe, f"host:{port}", "H", "2", "1500", "go"],
+                                    stdout=subprocess.PIPE, text=True)
+            time.sleep(0.3)
+            client = subprocess.Popen([exe, f"join:127.0.0.1:{relay}", "C", "2", "800"],
+                                      stdout=subprocess.PIPE, text=True)
+            host_out, client_out = (p.communicate(timeout=60)[0] for p in (host, client))
+        finally:
+            stop.set()
+            for t in threads:
+                t.join(timeout=2)
+
+    assert counts["dropped"] > 10, counts
+    assert "PORT 0 MASK 3" in host_out, host_out
+    assert "PORT 1 MASK 3" in client_out, client_out
+    assert "STARTED 1 SEED 00C0FFEE" in client_out, client_out
+    for o, other in ((host_out, 1), (client_out, 0)):
+        m = re.search(rf"SEE {other} con=1 pad=(\w\w) state=(\w\w)/(\w\w) seq_ok=(\d)", o)
+        assert m, o
+        pad, s0, s1, seq_ok = m.groups()
+        assert int(pad, 16) == 0x10 + other, o
+        assert int(s0, 16) == other + 1 and int(s1, 16) == other + 1, o
+        assert seq_ok == "1", o
+    assert re.search(r"MATCH n=80 parsed=1 phase=77 round=2 score3=9 seq_ok=1", client_out), client_out
+
+
+@need_cc
 def test_a_taken_port_fails_the_host():
     """A second host on a port another one holds does not start (and says
     why), rather than sharing the port and losing the joins to it."""
@@ -660,7 +764,7 @@ int main(void)
     v.my_port = 0; v.ports = 1; v.connected = 1;
     strcpy(v.names[0], "Me");
     npui_text(&u, &v, t, sizeof t);
-    CHECK(strstr(t, "TCP port 47250") && strstr(t, "P1 You") && strstr(t, "Waiting for players"));
+    CHECK(strstr(t, "UDP port 47250") && strstr(t, "P1 You") && strstr(t, "Waiting for players"));
     text_ok(&u, &v);
     CHECK(npui_key(&u, NPUI_OK, &v) == NPUI_C_NONE);     /* alone: no start */
     CHECK(npui_key(&u, NPUI_BACK, &v) == NPUI_C_CANCEL && u.screen == NPUI_ONLINE);

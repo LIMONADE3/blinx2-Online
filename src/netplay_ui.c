@@ -372,7 +372,7 @@ void npui_text(const struct npui *u, const struct npui_view *v, char *out, size_
         if (v->note)
             put(&o, "%.110s", v->note);
         else
-            put(&o, "TCP port %u: give the others your address", (unsigned)v->tcp_port);
+            put(&o, "UDP port %u: give the others your address", (unsigned)v->tcp_port);
         roster(&o, v);
         put(&o, players(v) >= 2 ? "{ctl:ok} start  {ctl:back} cancel"
                                 : "Waiting for players...  {ctl:back} cancel");
