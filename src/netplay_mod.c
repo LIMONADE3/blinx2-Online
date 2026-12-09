@@ -333,11 +333,29 @@ static int hooked_record(const struct xbox_mod_call *c)
 static uint8_t s_state_got[NP_ENTITIES];
 static uint8_t s_state_have[NP_ENTITIES];
 
+/* hp (+0x6C, int16): a hit this machine sees on another machine's
+ * character (a punch: both machines run it) takes its hp down here first.
+ * The owner's next state, sent before its own copy of the hit, held the
+ * old hp, and writing it put the hp back up, so when the owner's hit came
+ * the hp fell again and the game ran the hurt again: two screams. While
+ * the owner's hp is unchanged, a lower one here is kept, up to half a
+ * second; a change of the owner's hp always wins, and a hit the owner
+ * never had is undone once the half second is out. */
+#define ENT_HP 0x6Cu
+#define HP_HOLD_FRAMES 30u
+static int16_t s_hp_got[NP_ENTITIES];
+static uint8_t s_hp_have[NP_ENTITIES];
+static uint32_t s_hp_hold_until[NP_ENTITIES];
+
 static int apply_entity(int e, const uint8_t *blob, size_t n)
 {
     int k = e / NP_MEMBERS, m = e % NP_MEMBERS, ok;
     uint8_t *st = at(VA_PLAYERS + (uint32_t)k * NP_RECORD + (uint32_t)m * NP_ENTITY + ENT_STATE);
+    uint8_t *hpp = at(VA_PLAYERS + (uint32_t)k * NP_RECORD + (uint32_t)m * NP_ENTITY + ENT_HP);
     uint8_t mine = *st;
+    int16_t hp_mine, hp_owner;
+
+    memcpy(&hp_mine, hpp, 2);
 
     ok = np_state_apply_range(blob, n, at(VA_PLAYERS + (uint32_t)k * NP_RECORD), NP_RECORD,
                               (size_t)m * NP_ENTITY, (size_t)(m + 1) * NP_ENTITY) >= 0;
@@ -348,6 +366,19 @@ static int apply_entity(int e, const uint8_t *blob, size_t n)
             *st = mine;
         else
             s_state_got[e] = *st, s_state_have[e] = 1;
+        memcpy(&hp_owner, hpp, 2);
+        if (!s_hp_have[e] || hp_owner != s_hp_got[e]) {
+            s_hp_got[e] = hp_owner;
+            s_hp_have[e] = 1;
+            s_hp_hold_until[e] = 0;
+        } else if (hp_mine < hp_owner) {
+            if (!s_hp_hold_until[e])
+                s_hp_hold_until[e] = s_frame + HP_HOLD_FRAMES;
+            if ((int32_t)(s_frame - s_hp_hold_until[e]) < 0)
+                memcpy(hpp, &hp_mine, 2);
+        } else {
+            s_hp_hold_until[e] = 0;
+        }
     }
     return ok;
 }
@@ -389,9 +420,67 @@ static uint32_t rng_mix(uint32_t seed, uint32_t n)
     return x;
 }
 
+/* In a match, between rounds. Each machine runs its own match, and its
+ * rand drifts from the others' with what happens there (its AI, its
+ * effects), so the next round's spawn points, picked with rand, could put
+ * both teams on one spot. Out of live play (the phase is not 6, the round,
+ * or 7, its end) rand answers the same on every machine: from the host's
+ * seed, the round, the phase, the caller and how many times that caller
+ * asked in this phase, so a call one machine makes and another does not
+ * shifts nothing for the rest. In live play the game's own rand runs. */
+#define RAND_SITES      48
+#define RAND_SITE_LINES 120
+static uint32_t s_rsite_ret[RAND_SITES], s_rsite_n[RAND_SITES];
+static int s_rsites;
+static uint32_t s_rsite_key = 0xFFFFFFFFu;
+static int s_rsite_lines;
+
+static int match_rand_on(void)
+{
+    uint32_t phase;
+
+    if (!s_in_match || !s_api || !s_api->mem || np_role() == NP_OFF || np_my_port() < 0)
+        return 0;
+    phase = rd32(VA_VS_PHASE);
+    return phase != 6u && phase != 7u;
+}
+
+static uint32_t match_rand(uint32_t ret)
+{
+    uint32_t round = rd32(VA_VS_ROUND) & 0xFFu, phase = rd32(VA_VS_PHASE);
+    uint32_t key = round << 8 | (phase & 0xFFu), seed = s_env_session ? 0x5EED0B2u : np_seed();
+    int i;
+
+    if (key != s_rsite_key) {
+        s_rsite_key = key;
+        s_rsites = 0;
+    }
+    for (i = 0; i < s_rsites && s_rsite_ret[i] != ret; i++)
+        ;
+    if (i == s_rsites) {
+        if (s_rsites == RAND_SITES)
+            i = RAND_SITES - 1;         /* full: the last shares (never seen) */
+        else {
+            s_rsite_ret[i] = ret;
+            s_rsite_n[i] = 0;
+            s_rsites++;
+            if (s_rsite_lines < RAND_SITE_LINES) {
+                s_rsite_lines++;
+                s_api->log(&s_mod, "rand: round %u phase %u caller %08X (shared)", round, phase, ret);
+            }
+        }
+    }
+    return rng_mix(seed ^ key * 0x01000193u ^ ret, ++s_rsite_n[i]);
+}
+
 static void rand_pre(struct xbox_mod_call *c, void *user)
 {
     (void)user;
+    if (!s_rng_on && match_rand_on()) {
+        c->eax = (match_rand(rd32(c->esp)) >> 8) & 0x7FFFu;
+        c->skip = 1;
+        return;
+    }
     if (!s_rng_on)
         return;
     s_rng = s_rng * 214013u + 2531011u;     /* the CRT's own step */
@@ -2596,6 +2685,8 @@ static void on_frame(void *user)
         s_match_frames = 0;
         memset(s_ent_hooked_n, 0, sizeof s_ent_hooked_n);
         memset(s_state_have, 0, sizeof s_state_have);
+        memset(s_hp_have, 0, sizeof s_hp_have);
+        s_rsite_key = 0xFFFFFFFFu;
         item_sync_reset();
         if (match)
             log_players();

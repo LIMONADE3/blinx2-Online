@@ -208,6 +208,16 @@ In your settings file, under `[mods]` (quote the keys):
   hurt state on every machine, so the scream and the blink play for the
   one who hit too (the game runs a state's entry on the change, +3 holding
   the state before). hit: lines log what a player character's hit changed.
+- A remote character's hp that falls here first (a punch both machines
+  run) is kept while the owner's hp is unchanged, up to 30 frames, so the
+  owner's older state does not put it back up and the owner's hit then
+  run the hurt (and its scream) a second time.
+- Between rounds (any phase but 6 and 7) the game's rand answers the same
+  on every machine: from the host's seed, the round, the phase, the
+  caller's return address and its count of calls in that phase. The next
+  round's spawn points are picked then; each machine's own rand, drifted
+  apart in the round, could put both teams on one spot. `rand:` lines log
+  each caller once per phase.
 - No pause online: in a match's round (VS phases up to 7) START reads
   released on every port (netplay_pad_set_no_start); the title's pause
   would stop one machine's world alone. From the shop (phase 8) on it
