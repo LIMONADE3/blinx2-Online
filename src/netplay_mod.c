@@ -2526,6 +2526,56 @@ static void menu_scan(void)
     }
 }
 
+/* The spawn diagnostic: at each change of the VS round or phase, and 15,
+ * 60 and 180 frames after it, every character's position (char+0xEC) is
+ * logged as a spawn: line, own (*) or another machine's, to see where the
+ * second round's starts part between the machines. */
+static uint32_t s_sp_phase = 0xFFFFFFFFu, s_sp_round = 0xFFFFFFFFu, s_sp_at;
+static int s_sp_lines;
+
+static void spawn_log(const char *when)
+{
+    char line[1024];
+    int o, np = n_players();
+
+    if (s_sp_lines >= 400)
+        return;
+    o = snprintf(line, sizeof line, "spawn: round %u phase %u %s |", at(VA_VS_ROUND)[0], rd32(VA_VS_PHASE),
+                 when);
+    for (int e = 0; e < np * NP_MEMBERS && e < 16 && o < (int)sizeof line - 48; e++) {
+        float p[3];
+        uint32_t va = ent_va(e);
+
+        if (!va)
+            continue;
+        memcpy(p, at(va + 0xEC), 12);
+        o += snprintf(line + o, sizeof line - (size_t)o, " %d%s %.0f,%.0f,%.0f", e, own_entity(e) ? "*" : "",
+                      (double)p[0], (double)p[1], (double)p[2]);
+    }
+    s_api->log(&s_mod, "%s", line);
+    s_sp_lines++;
+}
+
+static void spawn_watch(void)
+{
+    uint32_t ph, rd, d;
+
+    if (!s_in_match || np_role() == NP_OFF)
+        return;
+    ph = rd32(VA_VS_PHASE);
+    rd = at(VA_VS_ROUND)[0];
+    if (ph != s_sp_phase || rd != s_sp_round) {
+        s_sp_phase = ph;
+        s_sp_round = rd;
+        s_sp_at = s_frame;
+        spawn_log("+0");
+        return;
+    }
+    d = s_frame - s_sp_at;
+    if (d == 15 || d == 60 || d == 180)
+        spawn_log(d == 15 ? "+15" : d == 60 ? "+60" : "+180");
+}
+
 static void on_frame(void *user)
 {
     char ev[96];
@@ -2564,6 +2614,7 @@ static void on_frame(void *user)
     if (s_on)
         watch_vs(team);
     menu_scan();
+    spawn_watch();
     /* No pause online: START reads released in the round (VS phases up to
      * 7: the intro, the live round, its end); from the shop (8) on it
      * works. */
