@@ -168,6 +168,7 @@ size_t np_item_pack(const struct np_item *it, uint8_t *out, size_t cap)
     out[4] = it->type;
     out[5] = it->variant;
     out[6] = it->has_vel;
+    out[7] = it->entity;
     for (int i = 0; i < 3; i++) {
         np_put32(out + 12 + 4 * i, it->pos[i]);
         np_put32(out + 24 + 4 * i, it->vel[i]);
@@ -178,7 +179,7 @@ size_t np_item_pack(const struct np_item *it, uint8_t *out, size_t cap)
 
 int np_item_parse(const uint8_t *blob, size_t n, struct np_item *it)
 {
-    if (n < NP_ITEM_BYTES || (blob[0] != NP_ITEM_SPAWN && blob[0] != NP_ITEM_GONE))
+    if (n < NP_ITEM_BYTES || blob[0] < NP_ITEM_SPAWN || blob[0] > NP_ITEM_TAKEN)
         return 0;
     it->op = blob[0];
     it->host_slot = blob[1];
@@ -186,6 +187,7 @@ int np_item_parse(const uint8_t *blob, size_t n, struct np_item *it)
     it->type = blob[4];
     it->variant = blob[5];
     it->has_vel = blob[6];
+    it->entity = blob[7];
     for (int i = 0; i < 3; i++) {
         it->pos[i] = np_get32(blob + 12 + 4 * i);
         it->vel[i] = np_get32(blob + 24 + 4 * i);

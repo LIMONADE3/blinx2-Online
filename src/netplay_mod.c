@@ -130,7 +130,11 @@
 /* One character's fields (an entity of NP_ENTITY bytes); every member of
  * the team sends them: movement, then the weapon in hand (+0x3E), hit-stun
  * (+0x60), hp (+0x6C) and ammo and capacity (+0x209). */
-#define DEFAULT_FIELDS "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4,0x3E+1,0x60+1,0x6C+2,0x209+2"
+/* Every character byte ent_player_update writes (position, facing, motion,
+ * animation, health, timers), but for its pointers (+0x1C8..+0x208, +0x2AC,
+ * +0x2C0, +0x2E4, +0x2F0) and its vacuum (+0x208..+0x274: the held items'
+ * pointers and count, which the item claims settle). */
+#define DEFAULT_FIELDS "0xA+56,0x4B+11,0x5B+98,0xC6+82,0x12C+28,0x14C+52,0x184+40,0x274+56,0x2B0+14,0x2D8+10,0x2E8+8,0x2F8+18"
 #define STALE_FRAMES   30               /* no new state for this long: let go */
 
 enum { SET_ENABLE, SET_PROMPT, SET_MATCH_INPUT, SET_REMOTE, SET_VIEW, SET_ROUND, SET_ITEMS, SET_N };
@@ -1468,10 +1472,13 @@ struct item_sync {
     uint32_t slot;                      /* its slot here */
     uint16_t serial;                    /* and the serial here */
     uint8_t state[8];                   /* bytes 1-8 last seen, for the item state: lines */
+    int8_t holder;                      /* the entity whose vacuum holds it here, or -1 */
+    int8_t winner;                      /* the host's ruling: who took it, or -1 */
 };
 static struct item_sync s_isync[ITEM_SLOTS];    /* by the host's slot */
 static uint32_t s_guest_block;
 static uint32_t s_items_sent, s_items_spawned, s_items_freed, s_items_gone, s_drops_skipped;
+static uint32_t s_items_claimed, s_items_ruled, s_items_taken;
 static int s_item_states_logged, s_item_spawn_failed;
 
 static int items_on(void)
@@ -1503,6 +1510,68 @@ static void item_remember(int host_slot, uint16_t host_serial, uint32_t slot)
     t->slot = slot;
     t->serial = slot_serial(slot);
     memcpy(t->state, at(slot) + 1, sizeof t->state);
+    t->holder = -1;
+    t->winner = -1;
+}
+
+/* ── who holds an item ──
+ *
+ * A character's vacuum: +0x209 the count, +0x210 the items' slots (up to
+ * 25 pointers, to +0x274), +0x46 + its character a copy of the count. A
+ * pickup (ent_item_update_all_b, 0x7B495) appends the slot there and sets
+ * the item's state to 7; firing frees it. */
+#define ENT_HELD_N      0x209u
+#define ENT_HELD        0x210u
+#define ENT_HELD_MAX    25
+#define ENT_HELD_COPY   0x46u
+#define ENT_CHAR        0x41u
+
+static uint32_t ent_va(int e)
+{
+    return VA_PLAYERS + (uint32_t)e * NP_ENTITY;
+}
+
+static int ent_held_n(int e)
+{
+    int n = (int8_t)*at(ent_va(e) + ENT_HELD_N);
+
+    return n < 0 ? 0 : n > ENT_HELD_MAX ? ENT_HELD_MAX : n;
+}
+
+static int own_entity(int e)
+{
+    return e >= 0 && record_port(e / NP_MEMBERS) == np_my_port();
+}
+
+static int item_holder(uint32_t slot)
+{
+    for (int e = 0; e < n_players() * NP_MEMBERS && e < NP_ENTITIES; e++)
+        for (int i = 0, n = ent_held_n(e); i < n; i++)
+            if (rd32(ent_va(e) + ENT_HELD + 4u * (uint32_t)i) == slot)
+                return e;
+    return -1;
+}
+
+/* Takes slot out of entity e's vacuum, as firing it would. */
+static void item_unhold(int e, uint32_t slot)
+{
+    uint32_t va = ent_va(e);
+    int n = ent_held_n(e), i = 0;
+
+    while (i < n && rd32(va + ENT_HELD + 4u * (uint32_t)i) != slot)
+        i++;
+    if (i == n)
+        return;
+    for (; i + 1 < n; i++)
+        XBOX_MOD_MEM32(s_api, va + ENT_HELD + 4u * (uint32_t)i) = rd32(va + ENT_HELD + 4u * (uint32_t)(i + 1));
+    XBOX_MOD_MEM32(s_api, va + ENT_HELD + 4u * (uint32_t)(n - 1)) = 0;
+    *at(va + ENT_HELD_N) = (uint8_t)(n - 1);
+    {
+        int ch = (int8_t)*at(va + ENT_CHAR);
+
+        if (ch >= 0 && ch < 4)
+            *at(va + ENT_HELD_COPY + (uint32_t)ch) = (uint8_t)(n - 1);
+    }
 }
 
 /* ent_item_free (0x79D30) takes the slot in ESI, which guest_call cannot
@@ -1595,18 +1664,74 @@ static void item_spawn_here(const struct np_item *it)
     s_items_spawned++;
 }
 
-/* Another machine's item is gone: free it here too. */
+/* The item, still here: out of whichever vacuum holds it, then freed. */
+static void item_drop_here(struct item_sync *t)
+{
+    int e;
+
+    t->live = 0;                        /* before the free: not announced back */
+    if (!at(t->slot)[0] || slot_serial(t->slot) != t->serial)
+        return;
+    e = item_holder(t->slot);
+    if (e >= 0)
+        item_unhold(e, t->slot);
+    item_free_slot(t->slot);
+    s_items_freed++;
+}
+
+static void item_send(uint8_t op, int h, uint16_t host_serial, int entity)
+{
+    struct np_item it;
+    uint8_t blob[NP_ITEM_BYTES];
+
+    memset(&it, 0, sizeof it);
+    it.op = op;
+    it.host_slot = (uint8_t)h;
+    it.serial = host_serial;
+    it.entity = (uint8_t)(entity < 0 ? 0xFF : entity);
+    if (np_item_pack(&it, blob, sizeof blob))
+        np_send_item(blob, sizeof blob);
+}
+
+/* Another machine's item is gone: free it here too, unless this machine's
+ * own character holds it (then this machine says when it goes). */
 static void item_gone_here(const struct np_item *it)
 {
     struct item_sync *t = &s_isync[it->host_slot];
 
     if (!t->live || t->host_serial != it->serial)
         return;
-    t->live = 0;                        /* before the free: not announced back */
-    if (at(t->slot)[0] && slot_serial(t->slot) == t->serial) {
-        item_free_slot(t->slot);
-        s_items_freed++;
-    }
+    if (at(t->slot)[0] && slot_serial(t->slot) == t->serial && own_entity(item_holder(t->slot)))
+        return;
+    item_drop_here(t);
+}
+
+/* The host's ruling: entity took the item. Anyone else here holding it, or
+ * it lying here, loses it. */
+static void item_taken_here(int h, uint16_t host_serial, int entity)
+{
+    struct item_sync *t = &s_isync[h];
+
+    if (!t->live || t->host_serial != host_serial)
+        return;
+    t->winner = (int8_t)entity;
+    if (at(t->slot)[0] && slot_serial(t->slot) == t->serial && item_holder(t->slot) == entity)
+        return;
+    item_drop_here(t);
+    s_items_taken++;
+}
+
+/* The host settles a pickup: the first claim on an item wins. */
+static void item_rule(int h, uint16_t host_serial, int entity)
+{
+    struct item_sync *t = &s_isync[h];
+
+    if (entity < 0 || entity >= n_players() * NP_MEMBERS || !t->live || t->host_serial != host_serial ||
+        t->winner >= 0)
+        return;
+    s_items_ruled++;
+    item_send(NP_ITEM_TAKEN, h, host_serial, entity);
+    item_taken_here(h, host_serial, entity);
 }
 
 static void item_sync_frame(void)
@@ -1621,6 +1746,10 @@ static void item_sync_frame(void)
                 item_spawn_here(&it);
             else if (it.op == NP_ITEM_GONE)
                 item_gone_here(&it);
+            else if (it.op == NP_ITEM_TAKE && my == 0)
+                item_rule(it.host_slot, it.serial, it.entity);
+            else if (it.op == NP_ITEM_TAKEN && my > 0)
+                item_taken_here(it.host_slot, it.serial, it.entity);
         }
     if (!on)
         return;
@@ -1632,16 +1761,34 @@ static void item_sync_frame(void)
             continue;
         e = at(t->slot);
         if (!e[0] || slot_serial(t->slot) != t->serial) {
-            memset(&it, 0, sizeof it);
-            it.op = NP_ITEM_GONE;
-            it.host_slot = (uint8_t)h;
-            it.serial = t->host_serial;
+            /* Gone here. Said by the machine whose character held it (it
+             * fired it), or by the host for one on the ground (it ran out).
+             * Another machine's character firing its copy here says nothing:
+             * that machine says it. */
             t->live = 0;
-            if (np_item_pack(&it, blob, sizeof blob)) {
-                np_send_item(blob, sizeof blob);
+            if (t->holder >= 0 ? own_entity(t->holder) : my == 0) {
+                item_send(NP_ITEM_GONE, h, t->host_serial, -1);
                 s_items_gone++;
             }
             continue;
+        }
+        /* Picked up here: by this machine's own character, a claim for the
+         * host to settle (the host settles its own at once). */
+        {
+            int holder = item_holder(t->slot);
+
+            if (holder != t->holder) {
+                t->holder = (int8_t)holder;
+                if (holder >= 0 && own_entity(holder) && t->winner < 0) {
+                    s_items_claimed++;
+                    if (my == 0)
+                        item_rule(h, t->host_serial, holder);
+                    else
+                        item_send(NP_ITEM_TAKE, h, t->host_serial, holder);
+                    if (!t->live)
+                        continue;
+                }
+            }
         }
         /* How a held or vacuumed item looks: bytes 1-8 when they change. */
         if (memcmp(t->state, e + 1, sizeof t->state)) {
@@ -1658,9 +1805,10 @@ static void item_sync_frame(void)
         }
     }
     if (s_frame % 600 == 0)
-        s_api->log(&s_mod, "items: %u sent, %u spawned, %u freed, %u gone sent, %u drops skipped, %u lost",
+        s_api->log(&s_mod, "items: %u sent, %u spawned, %u freed, %u gone sent, %u drops skipped, %u lost;"
+                   " %u claimed, %u ruled (host), %u taken from here",
                    s_items_sent, s_items_spawned, s_items_freed, s_items_gone, s_drops_skipped,
-                   np_items_dropped());
+                   np_items_dropped(), s_items_claimed, s_items_ruled, s_items_taken);
 }
 
 /* A client in a match: the host drops the items. */

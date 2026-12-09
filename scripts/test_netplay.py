@@ -242,6 +242,15 @@ int main(void)
         CHECK(memcmp(&a, &b2, sizeof a) == 0);
         ib[0] = 9;                  /* an op this build does not know */
         CHECK(np_item_parse(ib, sizeof ib, &b2) == 0);
+        /* a claim and the host's ruling carry the entity */
+        memset(&a, 0, sizeof a);
+        a.op = NP_ITEM_TAKE; a.host_slot = 17; a.serial = 0x1234; a.entity = 5;
+        CHECK(np_item_pack(&a, ib, sizeof ib) == NP_ITEM_BYTES);
+        CHECK(np_item_parse(ib, sizeof ib, &b2) == 1);
+        CHECK(memcmp(&a, &b2, sizeof a) == 0);
+        a.op = NP_ITEM_TAKEN;
+        CHECK(np_item_pack(&a, ib, sizeof ib) == NP_ITEM_BYTES);
+        CHECK(np_item_parse(ib, sizeof ib, &b2) == 1 && b2.op == NP_ITEM_TAKEN && b2.entity == 5);
     }
 
     {

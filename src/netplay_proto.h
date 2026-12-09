@@ -25,7 +25,7 @@
 #include <stdint.h>
 
 #define NP_MAGIC        0x4E325842u     /* "BX2N" */
-#define NP_VERSION      6u
+#define NP_VERSION      7u
 #define NP_PORTS        4
 #define NP_PAD_BYTES    18              /* the title's XINPUT_GAMEPAD packing */
 #define NP_NAME         16
@@ -36,8 +36,8 @@
 #define NP_ENTITY       0x30Cu          /* one character (ent_player, 0xCD2440 + i * 0x30C) */
 #define NP_MEMBERS      4               /* entity 4k is player k's own character, 4k+1..4k+3
                                            its teammates (the entity's id byte / 4 is the player) */
-#define NP_MAX_FIELDS   64              /* a team: 4 members x their fields */
-#define NP_MAX_MSG      2048            /* a whole record fits, with room */
+#define NP_MAX_FIELDS   128             /* a team: 4 members x their fields */
+#define NP_MAX_MSG      4096            /* a whole team's state fits, with room */
 /* Not 27015: that is Steam's game-server port, and another program
  * listening there took the joins on Windows (where SO_REUSEADDR let both
  * bind). 47250 is outside the ports games and Windows commonly use. */
@@ -158,13 +158,17 @@ int np_match_parse(const uint8_t *blob, size_t n, struct np_match *m);
  * spawn serial there. */
 #define NP_ITEM_SLOT    0x6Cu           /* an item pool slot */
 #define NP_ITEM_BYTES   (12u + 12u + 12u + NP_ITEM_SLOT)
-enum { NP_ITEM_SPAWN = 1, NP_ITEM_GONE = 2 };
+/* SPAWN and GONE as above. TAKE: a machine's own character picked the
+ * item up (entity), a claim to the host. TAKEN: the host's ruling, the
+ * first claim; every machine keeps the item only with that entity. */
+enum { NP_ITEM_SPAWN = 1, NP_ITEM_GONE = 2, NP_ITEM_TAKE = 3, NP_ITEM_TAKEN = 4 };
 
 struct np_item {
     uint8_t op;                         /* NP_ITEM_SPAWN or NP_ITEM_GONE */
     uint8_t host_slot;                  /* the slot on the host */
     uint16_t serial;                    /* the slot's serial (+0xE) on the host */
     uint8_t type, variant, has_vel;     /* ent_item_spawn's type and variant; a velocity given */
+    uint8_t entity;                     /* TAKE, TAKEN: the character (0xCD2440 + entity * 0x30C) */
     uint32_t pos[3], vel[3];            /* the spawn's position and velocity, floats' bits */
     uint8_t slot[NP_ITEM_SLOT];         /* SPAWN: the host's slot right after the spawn */
 };

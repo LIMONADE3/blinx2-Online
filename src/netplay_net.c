@@ -88,7 +88,7 @@ static void set_nodelay(np_sock s)
 
 /* ── state ─────────────────────────────────────────────────────────────── */
 
-#define OUT_CAP   32768
+#define OUT_CAP   131072
 #define MAX_LINKS 3
 #define EVENTS    8
 
@@ -594,7 +594,8 @@ static void host_message(struct link *l, uint8_t type, const uint8_t *p, size_t 
         queue_all(NP_STATUS, fwd, n, l);
     } else if (type == NP_ITEM && n == NP_ITEM_BYTES) {
         item_queue_locked(p);
-        queue_all(NP_ITEM, p, n, l);
+        if (p[0] != NP_ITEM_TAKE)       /* a claim is the host's alone to settle */
+            queue_all(NP_ITEM, p, n, l);
     } else if (type == NP_BYE) {
         close_link_locked(l, "said goodbye");
     }

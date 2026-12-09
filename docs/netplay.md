@@ -108,7 +108,7 @@ In your settings file, under `[mods]` (quote the keys):
 "netplay.port" = 47250
 "netplay.name" = "Sam"
 "netplay.session" = ""                # "host" or "join:<address>": no menu; RECOMP_NETPLAY wins
-"netplay.fields" = "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4,0x3E+1,0x60+1,0x6C+2,0x209+2"
+"netplay.fields" = "0xA+56,0x4B+11,0x5B+98,0xC6+82,0x12C+28,0x14C+52,0x184+40,0x274+56,0x2B0+14,0x2D8+10,0x2E8+8,0x2F8+18"
 "netplay.match_input" = "relay"       # or "none"
 "netplay.remote" = "overwrite"        # or "skip"
 "netplay.view" = "own"                # or "split"
@@ -125,24 +125,32 @@ In your settings file, under `[mods]` (quote the keys):
   `0xCD2440 + e * 0x30C`) each machine sends for every character of its
   team: `off+len` or `lo-hi`, inside `0x30C`. A player's team is the four
   entities from `4k` (its own character, then its AI teammates; the
-  entity's id byte over 4 is the player). The default is the movement state
-  (`+0x34`), position and previous position (`+0xEC`, `+0xF8`), velocity
-  (`+0x130`, `+0x138`, `+0x140`), run speed (`+0x154`), the weapon in hand
-  (`+0x3E`), hit-stun (`+0x60`), hp (`+0x6C`) and ammo and capacity
-  (`+0x209`). Facing and animation are not in it yet: their offsets are not
-  known. Every machine applies what it receives, so the sender's list is
+  entity's id byte over 4 is the player). The default is every byte
+  `ent_player_update` (`0x176150`) writes: the movement state (`+0x34`),
+  position (`+0xEC`), facing (`+0x108`, `+0x150`), velocity, speed, the
+  weapon in hand, hit-stun, hp, the animation and action timers (about 470
+  bytes a character). Left out: the pointers it follows (`+0x1C8`-`+0x208`,
+  `+0x2AC`, `+0x2C0`, `+0x2E4`, `+0x2F0`) and the vacuum (`+0x209` the
+  count, `+0x210` the held items), which the item claims settle instead.
+  Every machine applies what it receives, so the sender's list is
   the one that counts. A remote character's part is written after its own
   update (`ent_player_update`); one whose update the hook never sees gets
   it once a frame instead (the `team:` line says which ones it saw).
 - **items**: `on` (the default): only the host runs the VS item drops
   (`sub_000929A0`, which picks the type and the place with `rand`); each
   drop goes to the clients, which spawn it through `ent_item_spawn` and
-  copy the host's slot over theirs. Every machine watches those items: one
-  gone (picked up, vacuumed, expired) is announced and freed everywhere.
-  Two players taking the same item at once both get it (no host check
-  yet). `items:` lines every ten seconds count what was sent, spawned and
-  freed; `item state:` lines show a synced item's flags changing (how a
-  vacuumed one looks). `off`: every machine drops its own.
+  copy the host's slot over theirs. The host settles pickups: when a
+  machine's own character vacuums an item (its slot lands in the
+  character's `+0x210` list), that machine claims it (`TAKE`); the host
+  rules for the first claim (`TAKEN`), and every machine where anyone else
+  holds the item, or where it still lies on the ground, takes it out of
+  that vacuum and frees it. An item that goes is announced (`GONE`) by the
+  machine whose own character held it (it fired it) or, for one on the
+  ground, by the host (it ran out); a `GONE` for an item this machine's own
+  character holds is ignored. `items:` lines every ten seconds count what
+  was sent, spawned, freed, claimed, ruled and taken away; `item state:`
+  lines show a synced item's flags changing. `off`: every machine drops its
+  own.
 - **The status block** (always on in a match): `0xE9DA40 + p * 0x2A4`, a
   player's gold (`+0x14`) and its characters' weapons and ammo (`+0x40 +
   c * 0x98`, weapon `+0x50`, ammo `+0x53`). Its owner sends it when it
@@ -221,13 +229,12 @@ In your settings file, under `[mods]` (quote the keys):
 
 ## Next milestones
 
-1. Facing and animation fields (from the trace), so remote players look
-   right.
+1. Check the wider character fields in play; trim any that fight the
+   local update.
 2. Shots as events: "player 2 fired weapon W from here", spawned on every
    machine, so a hit lands on every screen alike.
-3. The host checks pickups: two players taking one item at once, only the
-   first gets it. Vacuumed items (the `item state:` lines show how they
-   look) held and fired as the owner's.
+3. A remote character's vacuum here: items it holds on its own machine
+   are freed here, not held, so its shots need (2).
 4. Time controls (PAUSE, SLOW, REW, REC) as host events applied on every
    machine.
 5. UDP for match traffic, so one lost packet does not stall the rest.
