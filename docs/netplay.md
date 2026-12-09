@@ -199,6 +199,11 @@ In your settings file, under `[mods]` (quote the keys):
   changed only a few times between small values is logged with its
   frame=value changes, and the frames of the button presses, to find the
   VS mode screen.
+- The pause is per player: in an online round (VS phases 6 and 7) START
+  is taken out of the local pad, so the title's pause (which stops the
+  world, 0xAE73B4, read by some 60 functions) never opens; a press opens
+  this machine's session menu instead (Resume, Leave), which takes the pad
+  while the match runs on.
 - The VS mode screen (after character select) is the host's alone: while
   the title is in its VS menu (state 20) and the menu's step 0xEB9E88 is 2,
   every port but the host's reads released (netplay_pad_set_host_only,

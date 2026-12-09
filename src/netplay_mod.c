@@ -2564,6 +2564,19 @@ static void on_frame(void *user)
     if (s_on)
         watch_vs(team);
     menu_scan();
+    /* The pause, per player: in the round START opens this machine's
+     * session menu (Resume, Leave) instead of the title's pause, so the
+     * match runs on; the menu takes the pad, the own character stands. */
+    {
+        uint32_t ph = rd32(VA_VS_PHASE);
+        int own = s_in_match && np_role() != NP_OFF && (ph == VS_PHASE_LIVE || ph == VS_PHASE_END);
+
+        netplay_pad_set_own_pause(own);
+        if (own && netplay_pad_take_pause() && s_ui.screen == NPUI_CLOSED) {
+            s_api->log(&s_mod, "pause: the own menu, the match runs on");
+            menu_open(NPUI_SESSION);
+        }
+    }
     if (s_ui.screen != NPUI_CLOSED) {
         struct npui_view v;
         int key;

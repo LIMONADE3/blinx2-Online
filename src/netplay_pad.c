@@ -33,6 +33,10 @@ uint32_t netplay_pad_presses(void)
 }
 static volatile int s_match, s_relay;
 static int (*volatile s_host_only)(void);
+static volatile int s_pause_own, s_pause_req;
+static int s_start_was;
+
+#define PAD_START 0x10u     /* the first byte of the button word */
 
 /* A screen only the host drives: every other port reads released. Asked
  * at the read, so each machine judges a press by its own menu state at
@@ -60,6 +64,16 @@ int netplay_pad(uint32_t port, uint8_t raw[18], int connected)
         return connected;
     /* The title reads port 0 every frame: the host is always there. */
     if (port == 0) {
+        /* The own pause: START never reaches the title (whose pause
+         * stops the world); a press asks netplay_mod.c for its menu. */
+        int start = raw[0] & PAD_START;
+
+        if (s_pause_own) {
+            if (start && !s_start_was)
+                s_pause_req = 1;
+            raw[0] &= (uint8_t)~PAD_START;
+        }
+        s_start_was = start;
         memcpy(s_local, raw, NP_PAD_BYTES);
         np_send_pad(s_local);
     }
@@ -100,4 +114,19 @@ void netplay_pad_set_match(int in_match, int relay)
 void netplay_pad_set_host_only(int (*fn)(void))
 {
     s_host_only = fn;
+}
+
+void netplay_pad_set_own_pause(int on)
+{
+    s_pause_own = on;
+    if (!on)
+        s_pause_req = 0;
+}
+
+int netplay_pad_take_pause(void)
+{
+    int r = s_pause_req;
+
+    s_pause_req = 0;
+    return r;
 }
