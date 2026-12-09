@@ -1258,11 +1258,19 @@ static const uint32_t k_bar_rets[] = {
     0x0020FCE8u, 0x0020FD32u, 0x0020FDFBu, 0x0020FE20u, 0x0020FE46u
 };
 #define BAR_DIVIDERS 5
+/* The text routine (sub_00047A00) adds its sprites from 0x480A3, its
+ * caller's return address 0x204C above that (a 0x2024-byte frame, four
+ * saved registers, five arguments): too far for the scan, and its frame
+ * holds stale words, so it is read there exactly. */
+#define TEXT_SPRITE_RET  0x000480A3u
+#define TEXT_CALLER_OFF  0x204Cu
+/* sub_0020F5E0's text: a downed player's countdown, in their view. */
+#define DOWN_COUNT_RET   0x0020F7E3u
 
 static int s_cam_lent;
 static uint32_t s_shift_vtx, s_shift_n, s_cam_count_was;
 static float s_shift_y[SHIFT_MAX];
-static uint32_t s_bar_moved, s_dividers_cut, s_shop_others_cut, s_shop_cams;
+static uint32_t s_bar_moved, s_dividers_cut, s_shop_others_cut, s_shop_cams, s_counts_cut;
 
 static int own_player(void)
 {
@@ -1282,20 +1290,29 @@ static int hud_online(void)
 
 /* In the live round, a sprite of the VS bar: 1, or 2 for a divider bar;
  * 0 for any other. */
+static int bar_ret(uint32_t v)
+{
+    if (v < 0x0020F820u || v >= 0x0020FE9Du)
+        return 0;
+    for (size_t i = 0; i < sizeof k_bar_rets / sizeof k_bar_rets[0]; i++)
+        if (v == k_bar_rets[i])
+            return i < BAR_DIVIDERS ? 2 : 1;
+    return 0;
+}
+
 static int vs_bar_sprite(uint32_t esp)
 {
     uint32_t ph = rd32(VA_VS_PHASE);
 
     if (ph != VS_PHASE_LIVE && ph != VS_PHASE_END)
         return 0;
+    if (rd32(esp) == TEXT_SPRITE_RET)
+        return bar_ret(rd32(esp + TEXT_CALLER_OFF));
     for (uint32_t off = 4; off < 0x400; off += 4) {
-        uint32_t v = rd32(esp + off);
+        int b = bar_ret(rd32(esp + off));
 
-        if (v < 0x0020F820u || v >= 0x0020FE9Du)
-            continue;
-        for (size_t i = 0; i < sizeof k_bar_rets / sizeof k_bar_rets[0]; i++)
-            if (v == k_bar_rets[i])
-                return i < BAR_DIVIDERS ? 2 : 1;
+        if (b)
+            return b;
     }
     return 0;
 }
@@ -1371,6 +1388,12 @@ static void sprite_pre(struct xbox_mod_call *c, void *user)
     if (s_shopdraw_depth && (int)rd32(VA_VIEW_INDEX) != own_player()) {
         c->skip = 1;
         s_shop_others_cut++;
+        return;
+    }
+    if (rd32(c->esp) == TEXT_SPRITE_RET && rd32(c->esp + TEXT_CALLER_OFF) == DOWN_COUNT_RET
+        && (int)rd32(VA_VIEW_INDEX) != own_player()) {
+        c->skip = 1;
+        s_counts_cut++;
         return;
     }
     bar = vs_bar_sprite(c->esp);
@@ -2200,8 +2223,8 @@ static void item_sync_frame(void)
                    s_shots_here, s_fires_skipped);
     if (s_frame % 600 == 0)
         s_api->log(&s_mod, "hud: %u VS bar sprites moved up, %u divider bars cut, %u other players' shop"
-                   " sprites cut, %u shop cameras into the drawn view", s_bar_moved, s_dividers_cut,
-                   s_shop_others_cut, s_shop_cams);
+                   " sprites cut, %u shop cameras into the drawn view, %u other players' countdowns cut",
+                   s_bar_moved, s_dividers_cut, s_shop_others_cut, s_shop_cams, s_counts_cut);
 }
 
 /* A client in a match: the host drops the items. */
@@ -2353,6 +2376,50 @@ static void item_calls_log(void)
     s_api->log(&s_mod, "item calls:%s", line);
 }
 
+/* The menu watch (a diagnostic): online, outside a match, every dword of
+ * the title's state block and the VS menu's globals that changes is
+ * logged, with the title state; a dword that keeps changing (a timer)
+ * goes quiet after MENU_WATCH_QUIET changes. It shows which screen the
+ * menus are on (the VS mode screen for the host-only pad). */
+#define MENU_WATCH_QUIET 12
+#define MENU_WATCH_LINES 400
+static const struct { uint32_t va, n; } k_menu_watch[] = {
+    { 0x005EB600u, 0x80 },  /* the title state block (state at 0x5EB620) */
+    { 0x00B21C80u, 0x20 },  /* around stage_team_mode */
+    { 0x00B22E00u, 0x40 },  /* around the menu's player count */
+};
+#define MENU_WATCH_WORDS (0x80 + 0x20 + 0x40)
+static uint32_t s_mw_val[MENU_WATCH_WORDS];
+static uint8_t s_mw_n[MENU_WATCH_WORDS];
+static int s_mw_primed, s_mw_lines;
+
+static void menu_watch(void)
+{
+    int w = 0;
+
+    if (np_role() == NP_OFF || s_in_match || s_mw_lines >= MENU_WATCH_LINES) {
+        s_mw_primed = 0;
+        return;
+    }
+    for (size_t r = 0; r < sizeof k_menu_watch / sizeof k_menu_watch[0]; r++)
+        for (uint32_t i = 0; i < k_menu_watch[r].n; i++, w++) {
+            uint32_t va = k_menu_watch[r].va + 4 * i, v = rd32(va);
+
+            if (s_mw_primed && v != s_mw_val[w] && s_mw_n[w] < MENU_WATCH_QUIET
+                && s_mw_lines < MENU_WATCH_LINES) {
+                if (++s_mw_n[w] == MENU_WATCH_QUIET)
+                    s_api->log(&s_mod, "menu: frame %u %08X %08X -> %08X (title state %u; quiet now)",
+                               s_frame, va, s_mw_val[w], v, rd32(0x005EB620u));
+                else
+                    s_api->log(&s_mod, "menu: frame %u %08X %08X -> %08X (title state %u)", s_frame, va,
+                               s_mw_val[w], v, rd32(0x005EB620u));
+                s_mw_lines++;
+            }
+            s_mw_val[w] = v;
+        }
+    s_mw_primed = 1;
+}
+
 static void on_frame(void *user)
 {
     char ev[96];
@@ -2390,6 +2457,7 @@ static void on_frame(void *user)
     }
     if (s_on)
         watch_vs(team);
+    menu_watch();
     if (s_ui.screen != NPUI_CLOSED) {
         struct npui_view v;
         int key;

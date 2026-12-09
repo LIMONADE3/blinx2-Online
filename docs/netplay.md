@@ -190,6 +190,12 @@ In your settings file, under `[mods]` (quote the keys):
   match's own (update, item spawn, fire, drops, rand) first, then the view
   and HUD ones, and the item free's diagnostic last. A `refused, the hooks
   are full` line at start names what did not fit.
+- The VS bar's text (sub_00047A00, a 0x2024-byte frame) is matched by its
+  caller's return address read exactly at 0x204C above the sprite add's
+  return; a downed player's countdown (sub_0020F5E0, return 0x20F7E3) is
+  cut in every view but the own one.
+- `menu:` lines (online, outside a match) log each change in the title's
+  state block and the VS menu's globals, to find the VS mode screen.
 - **host_round**: `on` (the default) makes the host's round the match's.
   The VS controller (`sub_0020BE00`, run by the stage update) is a phase
   machine: a phase (`0xEB3BF4`), a round (`0xEAE7C0`), a frame counter per
