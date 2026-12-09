@@ -194,8 +194,14 @@ In your settings file, under `[mods]` (quote the keys):
   caller's return address read exactly at 0x204C above the sprite add's
   return; a downed player's countdown (sub_0020F5E0, return 0x20F7E3) is
   cut in every view but the own one.
-- `menu:` lines (online, outside a match) log each change in the title's
-  state block and the VS menu's globals, to find the VS mode screen.
+- `menu:` lines: online, the first VS menu (title state 20) of a run is
+  scanned (the game's .data every 4 frames); when it ends, every dword that
+  changed only a few times between small values is logged with its
+  frame=value changes, and the frames of the button presses, to find the
+  VS mode screen.
+- The gun fire's new projectiles are all sent: a gun's bullets (type 0x25,
+  spawned at 0x1A0346), the random item (0x1A07D1) and two more (0x1A0BA6,
+  0x1A1BC9).
 - **host_round**: `on` (the default) makes the host's round the match's.
   The VS controller (`sub_0020BE00`, run by the stage update) is a phase
   machine: a phase (`0xEB3BF4`), a round (`0xEAE7C0`), a frame counter per

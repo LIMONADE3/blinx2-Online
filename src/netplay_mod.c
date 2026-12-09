@@ -1986,15 +1986,17 @@ static void item_gone_here(const struct np_item *it)
 /* ── shots ──
  *
  * ent_player_gun_fire (0x1A0260, player*) fires the vacuum's item itself
- * (out of the list, launched) or, for some, a new item (ent_item_spawn,
- * returning to 0x1A07D1). Only a character's own machine fires it: there
+ * (out of the list, launched) or new items through ent_item_spawn: a gun's
+ * bullets (type 0x25, returning to 0x1A0346), a random item (0x1A07D1) and
+ * two more (0x1A0BA6, 0x1A1BC9). All of them go to the others. Only a character's own machine fires it: there
  * the fire's projectiles go to the others (SHOT for a synced item, FIRE for
  * a new one), which fly them too, so a hit lands where the victim's own
  * machine sees it (its hp, hit-stun and knockback are then that machine's
  * state). Another machine's character never fires here. */
 #define VA_FIRE         0x001A0260u
-#define RET_FIRE_SPAWN  0x001A07D1u
-#define FIRE_NEW_MAX    8
+#define FIRE_NEW_MAX    24
+
+static const uint32_t k_fire_spawn_rets[] = { 0x001A0346u, 0x001A07D1u, 0x001A0BA6u, 0x001A1BC9u };
 
 static int s_fire_e = -1;               /* an own character's fire runs */
 static uint32_t s_fire_held[ENT_HELD_MAX], s_fire_new[FIRE_NEW_MAX];
@@ -2084,8 +2086,15 @@ static void fire_post(struct xbox_mod_call *c, void *user)
 /* ent_item_spawn's post, during an own fire: its new projectile. */
 static void fire_spawned(const struct xbox_mod_call *c)
 {
-    if (s_fire_e >= 0 && rd32(c->esp) == RET_FIRE_SPAWN && pool_slot(c->eax) && s_fire_new_n < FIRE_NEW_MAX)
-        s_fire_new[s_fire_new_n++] = c->eax;
+    uint32_t ret = rd32(c->esp);
+
+    if (s_fire_e < 0 || !pool_slot(c->eax) || s_fire_new_n >= FIRE_NEW_MAX)
+        return;
+    for (size_t i = 0; i < sizeof k_fire_spawn_rets / sizeof k_fire_spawn_rets[0]; i++)
+        if (ret == k_fire_spawn_rets[i]) {
+            s_fire_new[s_fire_new_n++] = c->eax;
+            return;
+        }
 }
 
 /* Another machine's shot: the synced item becomes that projectile here
@@ -2376,48 +2385,127 @@ static void item_calls_log(void)
     s_api->log(&s_mod, "item calls:%s", line);
 }
 
-/* The menu watch (a diagnostic): online, outside a match, every dword of
- * the title's state block and the VS menu's globals that changes is
- * logged, with the title state; a dword that keeps changing (a timer)
- * goes quiet after MENU_WATCH_QUIET changes. It shows which screen the
- * menus are on (the VS mode screen for the host-only pad). */
-#define MENU_WATCH_QUIET 12
-#define MENU_WATCH_LINES 400
-static const struct { uint32_t va, n; } k_menu_watch[] = {
-    { 0x005EB600u, 0x80 },  /* the title state block (state at 0x5EB620) */
-    { 0x00B21C80u, 0x20 },  /* around stage_team_mode */
-    { 0x00B22E00u, 0x40 },  /* around the menu's player count */
-};
-#define MENU_WATCH_WORDS (0x80 + 0x20 + 0x40)
-static uint32_t s_mw_val[MENU_WATCH_WORDS];
-static uint8_t s_mw_n[MENU_WATCH_WORDS];
-static int s_mw_primed, s_mw_lines;
+/* The menu scan (a diagnostic): online, in the VS menu (title state 20),
+ * the game's .data is compared every MS_PERIOD frames; a dword that
+ * changes only between small values (below MS_SMALL) and only a few times
+ * is a screen or cursor variable. When the menu ends, each such dword's
+ * changes (frame=value) are logged as menu: lines, with the frames of the
+ * button presses, to find the VS mode screen (made the host's alone). */
+#include <stdlib.h>
+#define MS_LO        0x003E14C0u    /* .data */
+#define MS_HI        0x0103DB3Cu
+#define MS_WORDS     ((MS_HI - MS_LO) / 4)
+#define MS_PERIOD    4
+#define MS_SMALL     0x40u
+#define MS_CHANGES   8
+#define MS_EVENTS    40000
+#define MS_PRESSES   96
+#define MS_LINES     400
+#define TITLE_STATE  0x005EB620u
+#define TITLE_VS     20u
 
-static void menu_watch(void)
+struct ms_event { uint32_t word, frame, value; };
+static uint8_t *s_ms_snap, *s_ms_n;     /* snapshot; changes per dword (255: a big one) */
+static struct ms_event *s_ms_ev;
+static int s_ms_nev, s_ms_npress, s_ms_done;
+static uint32_t s_ms_press[MS_PRESSES], s_ms_presses_was;
+
+static void menu_scan_report(void)
 {
-    int w = 0;
+    char line[400];
+    int lines = 0;
 
-    if (np_role() == NP_OFF || s_in_match || s_mw_lines >= MENU_WATCH_LINES) {
-        s_mw_primed = 0;
+    s_api->log(&s_mod, "menu: scan of the VS menu over; %d small changes, %d presses", s_ms_nev,
+               s_ms_npress);
+    {
+        int o = snprintf(line, sizeof line, "menu: presses at frames");
+
+        for (int i = 0; i < s_ms_npress && o < (int)sizeof line - 12; i++)
+            o += snprintf(line + o, sizeof line - (size_t)o, " %u", s_ms_press[i]);
+        s_api->log(&s_mod, "%s", line);
+    }
+    for (int e = 0; e < s_ms_nev && lines < MS_LINES; e++) {
+        uint32_t w = s_ms_ev[e].word;
+        int o, first = 1;
+
+        if (s_ms_n[w] == 0 || s_ms_n[w] > MS_CHANGES)
+            continue;
+        o = snprintf(line, sizeof line, "menu: %08X:", MS_LO + 4 * w);
+        for (int k = e; k < s_ms_nev && o < (int)sizeof line - 24; k++)
+            if (s_ms_ev[k].word == w) {
+                o += snprintf(line + o, sizeof line - (size_t)o, "%s f%u=%u", first ? "" : ",",
+                              s_ms_ev[k].frame, s_ms_ev[k].value);
+                first = 0;
+            }
+        s_ms_n[w] = 0;          /* logged once */
+        s_api->log(&s_mod, "%s", line);
+        lines++;
+    }
+}
+
+static void menu_scan_free(void)
+{
+    free(s_ms_snap), free(s_ms_n), free(s_ms_ev);
+    s_ms_snap = s_ms_n = NULL;
+    s_ms_ev = NULL;
+}
+
+static void menu_scan(void)
+{
+    const uint8_t *mem;
+    uint32_t presses;
+
+    if (s_ms_done)
+        return;
+    if (np_role() == NP_OFF || s_in_match || rd32(TITLE_STATE) != TITLE_VS) {
+        if (s_ms_snap) {
+            menu_scan_report();
+            menu_scan_free();
+            s_ms_done = 1;      /* once a session start */
+        }
         return;
     }
-    for (size_t r = 0; r < sizeof k_menu_watch / sizeof k_menu_watch[0]; r++)
-        for (uint32_t i = 0; i < k_menu_watch[r].n; i++, w++) {
-            uint32_t va = k_menu_watch[r].va + 4 * i, v = rd32(va);
-
-            if (s_mw_primed && v != s_mw_val[w] && s_mw_n[w] < MENU_WATCH_QUIET
-                && s_mw_lines < MENU_WATCH_LINES) {
-                if (++s_mw_n[w] == MENU_WATCH_QUIET)
-                    s_api->log(&s_mod, "menu: frame %u %08X %08X -> %08X (title state %u; quiet now)",
-                               s_frame, va, s_mw_val[w], v, rd32(0x005EB620u));
-                else
-                    s_api->log(&s_mod, "menu: frame %u %08X %08X -> %08X (title state %u)", s_frame, va,
-                               s_mw_val[w], v, rd32(0x005EB620u));
-                s_mw_lines++;
-            }
-            s_mw_val[w] = v;
+    mem = at(MS_LO);
+    presses = netplay_pad_presses();
+    if (!s_ms_snap) {
+        s_ms_snap = malloc(MS_WORDS * 4);
+        s_ms_n = calloc(MS_WORDS, 1);
+        s_ms_ev = malloc(sizeof *s_ms_ev * MS_EVENTS);
+        if (!s_ms_snap || !s_ms_n || !s_ms_ev) {
+            menu_scan_free();
+            s_ms_done = 1;
+            return;
         }
-    s_mw_primed = 1;
+        memcpy(s_ms_snap, mem, MS_WORDS * 4);
+        s_ms_nev = s_ms_npress = 0;
+        s_ms_presses_was = presses;
+        s_api->log(&s_mod, "menu: scanning the VS menu from frame %u", s_frame);
+        return;
+    }
+    if (presses != s_ms_presses_was && s_ms_npress < MS_PRESSES)
+        s_ms_press[s_ms_npress++] = s_frame;
+    s_ms_presses_was = presses;
+    if (s_frame % MS_PERIOD)
+        return;
+    for (uint32_t c = 0; c < MS_WORDS * 4; c += 4096) {
+        uint32_t len = MS_WORDS * 4 - c < 4096 ? MS_WORDS * 4 - c : 4096;
+
+        if (!memcmp(s_ms_snap + c, mem + c, len))
+            continue;
+        for (uint32_t b = c; b < c + len; b += 4) {
+            uint32_t was, now, w = b / 4;
+
+            memcpy(&was, s_ms_snap + b, 4);
+            memcpy(&now, mem + b, 4);
+            if (was == now)
+                continue;
+            if (was >= MS_SMALL || now >= MS_SMALL)
+                s_ms_n[w] = 255;
+            else if (s_ms_n[w] < 255 && ++s_ms_n[w] <= MS_CHANGES && s_ms_nev < MS_EVENTS)
+                s_ms_ev[s_ms_nev++] = (struct ms_event){ w, s_frame, now };
+        }
+        memcpy(s_ms_snap + c, mem + c, len);
+    }
 }
 
 static void on_frame(void *user)
@@ -2457,7 +2545,7 @@ static void on_frame(void *user)
     }
     if (s_on)
         watch_vs(team);
-    menu_watch();
+    menu_scan();
     if (s_ui.screen != NPUI_CLOSED) {
         struct npui_view v;
         int key;
