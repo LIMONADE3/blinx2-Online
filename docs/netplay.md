@@ -199,7 +199,15 @@ In your settings file, under `[mods]` (quote the keys):
 4. The host owns items and crystals (the timer, round and scores are
    done); clients send "I picked up item #12" and the host answers. The
    match log's `item:` lines (a new slot of the pool at `0xB22E68`, 256
-   x 0x6C, with its bytes) are what that layout is read from.
+   x 0x6C, with its bytes) are what that layout is read from. Who spawns
+   and who frees slots comes from hooks on `ent_item_spawn` (`0x794D0`,
+   cdecl(source, vel*, type, variant), returns the slot) and
+   `ent_item_free` (`0x79D30`, the slot in ESI): in a VS stage the first
+   call from each caller and type is a `spawn:` or `free:` line (return
+   address, type, slot, serial, position), and every ten seconds of a match
+   `item calls:` counts them all (`spawn:<caller>/<type>=<n>`). The spawn
+   draws from `rand`, which is each machine's own in a match, so the same
+   drop differs between machines until the host owns it.
 5. Time controls (PAUSE, SLOW, REW, REC) as host events applied on every
    machine.
 6. UDP for match traffic, so one lost packet does not stall the rest.

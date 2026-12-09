@@ -1327,6 +1327,109 @@ static void item_watch(void)
     }
 }
 
+/* Diagnostic for the item sync: who spawns and who frees pool slots in a VS
+ * stage. ent_item_spawn (0x794D0) is cdecl(source, vel*, type, variant)
+ * and returns the slot; ent_item_free (0x79D30) takes the slot in ESI. The
+ * first call from each (caller, type) is logged in full ("spawn:" and
+ * "free:" lines); later ones are counted, and the counts are logged every
+ * ten seconds ("item calls:"). */
+#define VA_ITEM_SPAWN 0x000794D0u
+#define VA_ITEM_FREE  0x00079D30u
+#define ITEM_KEYS     96
+
+struct item_key { uint32_t ret; uint8_t type, kind; uint32_t n; };
+static struct item_key s_item_keys[ITEM_KEYS];
+static int s_n_item_keys;
+
+static int item_diag_on(void)
+{
+    return np_role() != NP_OFF && rd32(VA_TEAM_MODE) == TEAM_MODE_VS;
+}
+
+/* Counts one call; 1 when (ret, type, kind) is new. */
+static int item_count(uint32_t ret, uint8_t type, uint8_t kind)
+{
+    for (int i = 0; i < s_n_item_keys; i++) {
+        struct item_key *k = &s_item_keys[i];
+
+        if (k->ret == ret && k->type == type && k->kind == kind) {
+            k->n++;
+            return 0;
+        }
+    }
+    if (s_n_item_keys < ITEM_KEYS)
+        s_item_keys[s_n_item_keys++] = (struct item_key){ ret, type, kind, 1 };
+    return 1;
+}
+
+static void item_spawn_post(struct xbox_mod_call *c, void *user)
+{
+    uint32_t ret, slot, src, vel, type, variant;
+    const uint8_t *e;
+
+    (void)user;
+    if (!item_diag_on())
+        return;
+    ret = rd32(c->esp);
+    src = XBOX_MOD_ARG32(s_api, c, 0);
+    vel = XBOX_MOD_ARG32(s_api, c, 1);
+    type = XBOX_MOD_ARG32(s_api, c, 2) & 0xFFu;
+    variant = XBOX_MOD_ARG32(s_api, c, 3) & 0xFFu;
+    slot = c->eax;
+    if (!item_count(ret, (uint8_t)type, 0))
+        return;
+    if (slot < VA_ITEMS || slot >= VA_ITEMS + ITEM_SLOTS * ITEM_SIZE) {
+        s_api->log(&s_mod, "spawn: frame %u ret %08X type %02X variant %02X src %08X: no slot (%08X)",
+                   s_frame, ret, type, variant, src, slot);
+        return;
+    }
+    e = at(slot);
+    s_api->log(&s_mod, "spawn: frame %u ret %08X type %02X variant %02X src %08X vel %08X"
+               " -> slot %u type %02X serial %u pos %.1f %.1f %.1f in_match %d",
+               s_frame, ret, type, variant, src, vel, (slot - VA_ITEMS) / ITEM_SIZE, e[2],
+               (unsigned)(e[0xE] | e[0xF] << 8), f_of(rd32(slot + 0x14)), f_of(rd32(slot + 0x18)),
+               f_of(rd32(slot + 0x1C)), s_in_match);
+}
+
+static void item_free_pre(struct xbox_mod_call *c, void *user)
+{
+    uint32_t ret, slot;
+    const uint8_t *e;
+
+    (void)user;
+    if (!item_diag_on() || s_api->version < 12)
+        return;
+    ret = rd32(c->esp);
+    slot = c->in_esi;
+    if (slot < VA_ITEMS || slot >= VA_ITEMS + ITEM_SLOTS * ITEM_SIZE) {
+        if (item_count(ret, 0xFF, 1))
+            s_api->log(&s_mod, "free: frame %u ret %08X slot %08X: not in the pool", s_frame, ret, slot);
+        return;
+    }
+    e = at(slot);
+    if (item_count(ret, e[2], 1))
+        s_api->log(&s_mod, "free: frame %u ret %08X slot %u type %02X serial %u pos %.1f %.1f %.1f in_match %d",
+                   s_frame, ret, (slot - VA_ITEMS) / ITEM_SIZE, e[2], (unsigned)(e[0xE] | e[0xF] << 8),
+                   f_of(rd32(slot + 0x14)), f_of(rd32(slot + 0x18)), f_of(rd32(slot + 0x1C)), s_in_match);
+}
+
+/* The counts so far, every ten seconds of a VS stage. */
+static void item_calls_log(void)
+{
+    char line[1024];
+    size_t n = 0;
+
+    if (!s_n_item_keys || s_frame % 600 != 0)
+        return;
+    for (int i = 0; i < s_n_item_keys && n + 32 < sizeof line; i++) {
+        const struct item_key *k = &s_item_keys[i];
+
+        n += (size_t)snprintf(line + n, sizeof line - n, " %s:%08X/%02X=%u",
+                              k->kind ? "free" : "spawn", k->ret, k->type, k->n);
+    }
+    s_api->log(&s_mod, "item calls:%s", line);
+}
+
 static void on_frame(void *user)
 {
     char ev[96];
@@ -1449,6 +1552,7 @@ static void on_frame(void *user)
                 match_follow();
         }
         item_watch();
+        item_calls_log();
         if (s_frame % 300 == 0)
             s_api->log(&s_mod, "round: phase %u round %u frames %u clock %.1f (%s: %u sent, %u applied, %u forced)",
                        rd32(VA_VS_PHASE), at(VA_VS_ROUND)[0], rd32(VA_VS_FRAMES),
@@ -1459,6 +1563,8 @@ static void on_frame(void *user)
         s_match_off = 0;
         s_item_logged = 0;
         memset(s_item_used, 0, sizeof s_item_used);
+        if (!item_diag_on())
+            s_n_item_keys = 0;      /* a new VS stage starts a new table */
     }
     hud_trace_frame();
     cam_debug();
@@ -1559,6 +1665,9 @@ static int init(const struct xbox_mod_api *api)
         else if (!api->hook(VA_SPRITE_ADD, sprite_pre, NULL, 0, NULL))
             api->log(&s_mod, "no hook on the sprite add: no HUD trace");
     }
+    if (!api->hook(VA_ITEM_SPAWN, NULL, item_spawn_post, 0, NULL)
+        || !api->hook(VA_ITEM_FREE, item_free_pre, NULL, 0, NULL))
+        api->log(&s_mod, "no hook on the item spawn or free: no spawn: or free: lines");
     if (!api->hook(VA_RAND, rand_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
         api->log(&s_mod, "no hook on rand (0x%08X): the menus' random picks are each machine's own",
                  VA_RAND);

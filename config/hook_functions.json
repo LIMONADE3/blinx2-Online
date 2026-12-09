@@ -56,7 +56,9 @@
    "0x0002E780",
    "0x00292510",
    "0x00029B40",
-   "0x0002E480"
+   "0x0002E480",
+   "0x000794D0",
+   "0x00079D30"
   ],
   "signatures": {},
   "st0": [
@@ -105,7 +107,9 @@
    "0x0002E780",
    "0x00292510",
    "0x00029B40",
-   "0x0002E480"
+   "0x0002E480",
+   "0x000794D0",
+   "0x00079D30"
   ]
  },
  "functions": [
@@ -599,6 +603,24 @@
    "entry": "0x0002E480",
    "va": "0x0002E480",
    "name": "sub_0002E480",
+   "signature": "",
+   "ret_pop": 0,
+   "x87": false,
+   "x87_from": "override"
+  },
+  {
+   "entry": "0x000794D0",
+   "va": "0x000794D0",
+   "name": "sub_000794D0",
+   "signature": "",
+   "ret_pop": 0,
+   "x87": false,
+   "x87_from": "override"
+  },
+  {
+   "entry": "0x00079D30",
+   "va": "0x00079D30",
+   "name": "sub_00079D30",
    "signature": "",
    "ret_pop": 0,
    "x87": false,
