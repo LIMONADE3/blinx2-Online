@@ -222,6 +222,7 @@ size_t np_match_pack(const struct np_match *m, uint8_t *out, size_t cap)
     np_put32(out + 0, m->phase);
     out[4] = m->round;
     out[5] = m->flag;
+    out[6] = m->last;
     np_put32(out + 8, m->frames);
     np_put32(out + 12, m->count);
     np_put32(out + 16, m->held);
@@ -244,6 +245,7 @@ int np_match_parse(const uint8_t *blob, size_t n, struct np_match *m)
     m->phase = np_get32(blob + 0);
     m->round = blob[4];
     m->flag = blob[5];
+    m->last = blob[6];
     m->frames = np_get32(blob + 8);
     m->count = np_get32(blob + 12);
     m->held = np_get32(blob + 16);

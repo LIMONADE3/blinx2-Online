@@ -101,6 +101,7 @@
 #define VA_VS_HELD       0x00E98C34u
 #define VA_VS_MODE       0x00EA9480u
 #define VA_VS_MARK       0x00EBA278u
+#define VA_VS_LAST       0x00E9E53Cu    /* phase 3: the intro shots are over */
 #define VA_VS_FADE       0x00EAE80Cu    /* float */
 #define VA_VS_WINNER     0x00EAE7D8u
 #define VA_VS_STARTED    0x00EAE7E0u
@@ -114,6 +115,14 @@
 #define ITEM_SLOTS       256u
 #define ITEM_SIZE        0x6Cu
 #define MATCH_SYNC_AFTER 20             /* messages in another phase before it is forced */
+/* The phase machine's live round is phase 6, and the only way in is phase 4:
+ * after 30 frames (0xE9E510 reaching 0x1E) it points every player's camera
+ * back at its player (sub_000297A0), sets the views and saves the round's
+ * start. A client forced straight into phase 6 skips that and keeps the
+ * intro's camera, so it is put in phase 4 one frame before instead. */
+#define VS_PHASE_HANDOVER 4u
+#define VS_PHASE_LIVE     6u
+#define VS_HANDOVER_AT    0x1Du
 #define CAM_STATE        0x140u
 #define CAM_TARGET       0x78u          /* cam_state: the followed object */
 #define TEAM_MODE_VS     3u
@@ -1130,8 +1139,10 @@ static void hud_trace_frame(void)
         s_hud_trace_at = 0;
         return;
     }
-    if (!s_hud_trace_at)
-        s_hud_trace_at = s_frame + 90;  /* three seconds in */
+    /* Two seconds into the live round (phase 6), when the timer and the
+     * scores are up: the intro before it draws neither. */
+    if (!s_hud_trace_at && rd32(VA_VS_PHASE) == VS_PHASE_LIVE)
+        s_hud_trace_at = s_frame + 120;
     if (s_frame == s_hud_trace_at) {
         s_hud_tracing = 1;
         s_hud_n = 0;
@@ -1242,6 +1253,7 @@ static void match_send(void)
     m.held = rd32(VA_VS_HELD);
     m.mode = rd32(VA_VS_MODE);
     m.mark = rd32(VA_VS_MARK);
+    m.last = rd32(VA_VS_LAST) != 0;
     m.fade = rd32(VA_VS_FADE);
     m.winner = rd32(VA_VS_WINNER);
     m.started = rd32(VA_VS_STARTED);
@@ -1278,11 +1290,19 @@ static void match_follow(void)
     } else if (++s_match_off >= MATCH_SYNC_AFTER) {
         s_api->log(&s_mod, "round: phase %u round %u here, the host is in phase %u round %u: following",
                    rd32(VA_VS_PHASE), at(VA_VS_ROUND)[0], m.phase, m.round);
-        XBOX_MOD_MEM32(s_api, VA_VS_PHASE) = m.phase;
         at(VA_VS_ROUND)[0] = m.round;
         s_match_off = 0;
         s_match_forced++;
-        same = 1;
+        if (m.phase == VS_PHASE_LIVE && rd32(VA_VS_PHASE) != VS_PHASE_HANDOVER) {
+            /* Through the handover: this machine's own phase 4 runs it on
+             * the controller's next frame, then the phases are the same. */
+            XBOX_MOD_MEM32(s_api, VA_VS_PHASE) = VS_PHASE_HANDOVER;
+            XBOX_MOD_MEM32(s_api, VA_VS_COUNT) = VS_HANDOVER_AT;
+            s_api->log(&s_mod, "round: through phase %u first, for the cameras", VS_PHASE_HANDOVER);
+        } else {
+            XBOX_MOD_MEM32(s_api, VA_VS_PHASE) = m.phase;
+            same = 1;
+        }
     }
     if (same) {
         XBOX_MOD_MEM32(s_api, VA_VS_FRAMES) = m.frames;
@@ -1290,6 +1310,7 @@ static void match_follow(void)
         XBOX_MOD_MEM32(s_api, VA_VS_HELD) = m.held;
         XBOX_MOD_MEM32(s_api, VA_VS_MODE) = m.mode;
         XBOX_MOD_MEM32(s_api, VA_VS_MARK) = m.mark;
+        XBOX_MOD_MEM32(s_api, VA_VS_LAST) = m.last;
         XBOX_MOD_MEM32(s_api, VA_VS_FADE) = m.fade;
         XBOX_MOD_MEM32(s_api, VA_VS_WINNER) = m.winner;
         XBOX_MOD_MEM32(s_api, VA_VS_STARTED) = m.started;

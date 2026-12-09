@@ -191,7 +191,7 @@ int main(void)
 
         memset(&a, 0, sizeof a);
         memset(&b2, 0, sizeof b2);
-        a.phase = 9; a.round = 3; a.flag = 1; a.frames = 1234; a.count = 55; a.held = 6;
+        a.phase = 9; a.round = 3; a.flag = 1; a.last = 1; a.frames = 1234; a.count = 55; a.held = 6;
         a.mode = 2; a.mark = 4; a.fade = 0x3F800000u; a.winner = 2; a.started = 1;
         a.elapsed = 0x42C80000u;
         for (int i = 0; i < NP_MATCH_SCORES; i++)

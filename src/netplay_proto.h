@@ -25,7 +25,7 @@
 #include <stdint.h>
 
 #define NP_MAGIC        0x4E325842u     /* "BX2N" */
-#define NP_VERSION      4u
+#define NP_VERSION      5u
 #define NP_PORTS        4
 #define NP_PAD_BYTES    18              /* the title's XINPUT_GAMEPAD packing */
 #define NP_NAME         16
@@ -119,6 +119,8 @@ static inline uint32_t np_get32(const uint8_t *p)
 struct np_match {
     uint32_t phase;                     /* the controller's phase (0xEB3BF4) */
     uint8_t round, flag;                /* round counter (0xEAE7C0), round-over flag (0xEAE7C3) */
+    uint8_t last;                       /* 0xE9E53C: phase 3's intro shots are over (the fade
+                                           then leads to phase 4, not the next shot) */
     uint32_t frames;                    /* 0xE981F8: frames in this phase */
     uint32_t count, held, mode, mark;   /* 0xE9E510, 0xE98C34, 0xEA9480, 0xEBA278 */
     uint32_t fade;                      /* 0xEAE80C, a float's bits */

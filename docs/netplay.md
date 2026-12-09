@@ -111,7 +111,7 @@ In your settings file, under `[mods]` (quote the keys):
 "netplay.host_round" = "on"           # or "off"
 "netplay.owners" = ""                 # e.g. "0,1,2,3"
 "netplay.trace" = ""                  # e.g. "netplay-trace.tsv"
-"netplay.hud_trace" = ""              # e.g. 'E:\b2\hud-trace.txt': one match frame's HUD draws
+"netplay.hud_trace" = ""              # e.g. 'E:\b2\hud-trace.txt': one live-round frame's HUD draws
 ```
 
 - **prompt**: `off` leaves VS local without asking; F8 still opens the
@@ -145,9 +145,15 @@ In your settings file, under `[mods]` (quote the keys):
   the clock (it moves `0xDE01B4` so the elapsed time matches) and the
   scores over its own each frame, and leaves its own phase and round
   alone, so its controller runs the changes itself (freezes the players,
-  starts the next round) when the counters reach them. When its phase or
-  round has differed from the host's for 20 messages in a row it takes the
-  host's (`round: ... following` in the log). A score the client's own game
+  starts the next round) when the counters reach them. The message also
+  carries `0xE9E53C`, phase 3's "the intro shots are over": without it a
+  client's fade led to another shot instead of phase 4, and it replayed the
+  intro. When its phase or round has differed from the host's for 20
+  messages in a row it takes the host's (`round: ... following` in the
+  log), except into phase 6, the live round: the only way in is phase 4,
+  which after 30 frames points every camera back at its player, so a
+  client is put in phase 4 one frame before that instead (`round: through
+  phase 4 first`). A score the client's own game
   adds for a moment is written back by the next message. `off` keeps every
   machine's own. The log shows a `round:` line every five seconds.
 - **owners**: the port of player records 0-3, when the game's own pad
