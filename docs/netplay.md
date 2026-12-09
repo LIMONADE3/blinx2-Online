@@ -204,6 +204,11 @@ In your settings file, under `[mods]` (quote the keys):
   world, 0xAE73B4, read by some 60 functions) never opens; a press opens
   this machine's session menu instead (Resume, Leave), which takes the pad
   while the match runs on.
+- Leave in a match ends the session and goes to the menus the way the
+  game's own VS pause quit does: exit kind 0xAE7A08 = 1, the pause flag
+  set, then sub_00016C20 (eax 1; 320.0, 240.0) starts the fade that
+  menu_pause_draw carries out. The other machine, its match left with one
+  player (or its link gone), ends the session and goes the same way.
 - The VS mode screen (after character select) is the host's alone: while
   the title is in its VS menu (state 20) and the menu's step 0xEB9E88 is 2,
   every port but the host's reads released (netplay_pad_set_host_only,

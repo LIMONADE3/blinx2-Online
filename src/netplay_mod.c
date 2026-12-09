@@ -1077,6 +1077,30 @@ static int session_start(int role, const char *addr)
     return 1;
 }
 
+/* Out of a VS match to the menus, the way the game's own pause does it
+ * (sub_000649B0 at 0x65165, a VS match taking the 1 path): exit kind
+ * 0xAE7A08 = 1, then sub_00016C20 (eax 1, the fade's centre 320, 240 on the
+ * stack) starts the fade, which menu_pause_draw (0x17130, run only while
+ * the pause flag is set) carries out: kind 1 in VS is its step 9. */
+#define VA_PAUSE_FLAG   0x00AE73B4u
+#define VA_EXIT_KIND    0x00AE7A08u
+#define VA_EXIT_FADE    0x00016C20u
+
+static void vs_quit_to_menu(const char *why)
+{
+    uint32_t args[2] = { 0x43A00000u, 0x43700000u }, ret = 0;     /* 320.0f, 240.0f */
+    struct xbox_guest_args a = { 1, 0, 0, args, 2 };
+
+    if (s_api->version < 12 || !s_api->guest_call || !s_api->mem) {
+        s_api->log(&s_mod, "quit (%s): this toolkit has no guest call; the match goes on here", why);
+        return;
+    }
+    XBOX_MOD_MEM32(s_api, VA_PAUSE_FLAG) = 1;
+    XBOX_MOD_MEM32(s_api, VA_EXIT_KIND) = 1;
+    s_api->guest_call(VA_EXIT_FADE, &a, &ret);
+    s_api->log(&s_mod, "quit (%s): out of the match to the menus", why);
+}
+
 static void session_end(const char *why)
 {
     if (np_role() == NP_OFF)
@@ -1115,10 +1139,15 @@ static void run(int cmd)
     case NPUI_C_RESUME:
         menu_closed();
         break;
-    case NPUI_C_LEAVE:
+    case NPUI_C_LEAVE: {
+        int was_in_match = s_in_match;
+
         session_end("left from the menu");
         menu_closed();
+        if (was_in_match)
+            vs_quit_to_menu("left");
         break;
+    }
     }
 }
 
@@ -2612,6 +2641,23 @@ static void on_frame(void *user)
      * (half a second without player updates) ends what the setup began. */
     if (s_frame - s_updates_frame > 30)
         s_stage_seen = 0;
+    /* The other player gone in a match (their leave, a lost link): this
+     * one goes to the menus too, the session over. */
+    if (s_in_match && (np_role() == NP_OFF || my < 0 || __builtin_popcount(np_ports() & 0xFu) < 2)) {
+        if (s_ui.screen != NPUI_CLOSED) {
+            npui_open(&s_ui, NPUI_CLOSED);
+            menu_closed();
+        }
+        if (np_role() == NP_OFF) {      /* the link ended it already */
+            view_restore("the other player left");
+            netplay_pad_set_match(0, 0);
+            s_in_match = 0;
+        } else {
+            session_end("the other player left");
+        }
+        vs_quit_to_menu("the other player left");
+        return;
+    }
     match = my >= 0 && (team & 0xFFu) == TEAM_MODE_VS && s_stage_seen
             && s_frame - s_updates_frame <= 2;
     if (match != s_in_match) {
