@@ -209,6 +209,12 @@ In your settings file, under `[mods]` (quote the keys):
   set, then sub_00016C20 (eax 1; 320.0, 240.0) starts the fade that
   menu_pause_draw carries out. The other machine, its match left with one
   player (or its link gone), ends the session and goes the same way.
+  The match's ports stay plugged, reading released, till the title has
+  left the stage (netplay_pad_set_ghost): an unplugged port there stops
+  the game at its "reconnect the controller" screen.
+- One START, one pause: the menu's Choose waits for the START that opened
+  it to be released, and after the menu a START still held opens nothing
+  till it is released (netplay_pad_latch_start).
 - The VS mode screen (after character select) is the host's alone: while
   the title is in its VS menu (state 20) and the menu's step 0xEB9E88 is 2,
   every port but the host's reads released (netplay_pad_set_host_only,
