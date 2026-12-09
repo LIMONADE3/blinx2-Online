@@ -147,10 +147,19 @@ In your settings file, under `[mods]` (quote the keys):
   that vacuum and frees it. An item that goes is announced (`GONE`) by the
   machine whose own character held it (it fired it) or, for one on the
   ground, by the host (it ran out); a `GONE` for an item this machine's own
-  character holds is ignored. `items:` lines every ten seconds count what
-  was sent, spawned, freed, claimed, ruled and taken away; `item state:`
-  lines show a synced item's flags changing. `off`: every machine drops its
-  own.
+  character holds is ignored. Shots: only a character's own machine runs
+  its fire (`ent_player_gun_fire`, `0x1A0260`; another machine's character
+  never fires there). The fire launches the vacuum's item itself, which
+  goes out as `SHOT` (the synced item and its slot bytes as it left), or
+  spawns a new item, which goes out as `FIRE`; every other machine turns
+  its copy into that projectile, or spawns one, and flies it. A hit then
+  lands where the victim's own machine sees it, so its hp, hit-stun and
+  knockback are that machine's and reach the others as its state. A
+  projectile ends on each machine by itself (no `GONE`). `items:` lines
+  every ten seconds count what was sent, spawned, freed, claimed, ruled
+  and taken away, the shots sent and flown here, and the other machines'
+  fires skipped here; `item state:` lines show a synced item's flags
+  changing. `off`: every machine drops its own, and fires its own.
 - **The status block** (always on in a match): `0xE9DA40 + p * 0x2A4`, a
   player's gold (`+0x14`) and its characters' weapons and ammo (`+0x40 +
   c * 0x98`, weapon `+0x50`, ammo `+0x53`). Its owner sends it when it
@@ -231,10 +240,11 @@ In your settings file, under `[mods]` (quote the keys):
 
 1. Check the wider character fields in play; trim any that fight the
    local update.
-2. Shots as events: "player 2 fired weapon W from here", spawned on every
-   machine, so a hit lands on every screen alike.
+2. Check the shots in play (a projectile flies a frame or two behind on the
+   other machines; the shooter's machine shows its own hit a round trip
+   late).
 3. A remote character's vacuum here: items it holds on its own machine
-   are freed here, not held, so its shots need (2).
+   are freed here, not held (the HUD only draws the own player's).
 4. Time controls (PAUSE, SLOW, REW, REC) as host events applied on every
    machine.
 5. UDP for match traffic, so one lost packet does not stall the rest.

@@ -251,6 +251,11 @@ int main(void)
         a.op = NP_ITEM_TAKEN;
         CHECK(np_item_pack(&a, ib, sizeof ib) == NP_ITEM_BYTES);
         CHECK(np_item_parse(ib, sizeof ib, &b2) == 1 && b2.op == NP_ITEM_TAKEN && b2.entity == 5);
+        a.op = NP_ITEM_FIRE;        /* the last op this build knows */
+        CHECK(np_item_pack(&a, ib, sizeof ib) == NP_ITEM_BYTES);
+        CHECK(np_item_parse(ib, sizeof ib, &b2) == 1 && b2.op == NP_ITEM_FIRE);
+        ib[0] = NP_ITEM_FIRE + 1;
+        CHECK(np_item_parse(ib, sizeof ib, &b2) == 0);
     }
 
     {

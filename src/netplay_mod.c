@@ -715,16 +715,41 @@ static void remap_leave(void)
         XBOX_MOD_MEM32(s_api, VA_VIEW_INDEX) = 0;
 }
 
+/* Two HUD draws take the view as their player (stage_render passes its
+ * view loop's index): the status bar (sub_00072010) and the vacuum and
+ * its items (sub_0006B1F0). With the index remapped, their argument says
+ * this machine's player too, and 0 again on return. */
+#define VA_HUD_STATUS 0x00072010u
+#define VA_HUD_VACUUM 0x0006B1F0u
+
+static uint32_t s_hud_arg_at;           /* the stack argument rewritten, or 0 */
+
 static void reader_pre(struct xbox_mod_call *c, void *user)
 {
-    (void)c, (void)user;
+    uint32_t va = (uint32_t)(uintptr_t)user;
+    int before = s_remap_depth;
+
     remap_enter();
+    if (before == 0 && s_remap_depth == 1 && !s_hud_arg_at && (va == VA_HUD_STATUS || va == VA_HUD_VACUUM) &&
+        XBOX_MOD_ARG32(s_api, c, 0) == 0) {
+        s_hud_arg_at = c->esp + 4u;
+        XBOX_MOD_MEM32(s_api, s_hud_arg_at) = (uint32_t)s_remap_to;
+    }
+}
+
+static void hud_arg_restore(void)
+{
+    if (s_hud_arg_at)
+        XBOX_MOD_MEM32(s_api, s_hud_arg_at) = 0;
+    s_hud_arg_at = 0;
 }
 
 static void reader_post(struct xbox_mod_call *c, void *user)
 {
     (void)c, (void)user;
     remap_leave();
+    if (s_remap_depth == 0)
+        hud_arg_restore();
 }
 
 static void render_pre(struct xbox_mod_call *c, void *user)
@@ -747,6 +772,7 @@ static void render_post(struct xbox_mod_call *c, void *user)
 {
     (void)c, (void)user;
     s_in_render = 0;
+    hud_arg_restore();
     if (s_remap_depth) {                /* a reader that never returned (longjmp) */
         s_remap_depth = 0;
         XBOX_MOD_MEM32(s_api, VA_VIEW_INDEX) = 0;
@@ -1474,11 +1500,13 @@ struct item_sync {
     uint8_t state[8];                   /* bytes 1-8 last seen, for the item state: lines */
     int8_t holder;                      /* the entity whose vacuum holds it here, or -1 */
     int8_t winner;                      /* the host's ruling: who took it, or -1 */
+    uint8_t shot;                       /* fired: a projectile, which each machine ends itself */
 };
 static struct item_sync s_isync[ITEM_SLOTS];    /* by the host's slot */
 static uint32_t s_guest_block;
 static uint32_t s_items_sent, s_items_spawned, s_items_freed, s_items_gone, s_drops_skipped;
 static uint32_t s_items_claimed, s_items_ruled, s_items_taken;
+static uint32_t s_shots_sent, s_shots_here, s_fires_skipped;
 static int s_item_states_logged, s_item_spawn_failed;
 
 static int items_on(void)
@@ -1512,6 +1540,7 @@ static void item_remember(int host_slot, uint16_t host_serial, uint32_t slot)
     memcpy(t->state, at(slot) + 1, sizeof t->state);
     t->holder = -1;
     t->winner = -1;
+    t->shot = 0;
 }
 
 /* ── who holds an item ──
@@ -1630,8 +1659,9 @@ static void item_host_dropped(const struct xbox_mod_call *c)
     item_remember(it.host_slot, it.serial, slot);
 }
 
-/* A client: the host's drop, spawned here. */
-static void item_spawn_here(const struct np_item *it)
+/* Another machine's item, spawned here through ent_item_spawn and given
+ * that machine's slot bytes; the slot, or 0. */
+static uint32_t item_spawn_copy(const struct np_item *it)
 {
     uint32_t args[4], slot = 0;
     struct xbox_guest_args a = { 0, 0, 0, args, 4 };
@@ -1640,7 +1670,7 @@ static void item_spawn_here(const struct np_item *it)
     if (!s_guest_block)
         s_guest_block = s_api->guest_alloc(&s_mod, 0x1000, 0x1000);
     if (!s_guest_block)
-        return;
+        return 0;
     memcpy(at(s_guest_block), it->pos, 12);
     memcpy(at(s_guest_block + 0x10), it->vel, 12);
     args[0] = s_guest_block;
@@ -1652,7 +1682,7 @@ static void item_spawn_here(const struct np_item *it)
         if (s_item_spawn_failed++ < 5)
             s_api->log(&s_mod, "item: the host's type %02X (its slot %u) did not spawn here (%08X)",
                        it->type, it->host_slot, slot);
-        return;
+        return 0;
     }
     /* The host's slot over this one: what the spawn drew from rand (the
      * spin, the drop's variant) is the host's. The used byte and this
@@ -1660,6 +1690,16 @@ static void item_spawn_here(const struct np_item *it)
     e = at(slot);
     memcpy(e + 1, it->slot + 1, 0xE - 1);
     memcpy(e + 0x10, it->slot + 0x10, NP_ITEM_SLOT - 0x10);
+    return slot;
+}
+
+/* A client: the host's drop, spawned here. */
+static void item_spawn_here(const struct np_item *it)
+{
+    uint32_t slot = item_spawn_copy(it);
+
+    if (!slot)
+        return;
     item_remember(it->host_slot, it->serial, slot);
     s_items_spawned++;
 }
@@ -1699,11 +1739,142 @@ static void item_gone_here(const struct np_item *it)
 {
     struct item_sync *t = &s_isync[it->host_slot];
 
-    if (!t->live || t->host_serial != it->serial)
+    if (!t->live || t->host_serial != it->serial || t->shot)
         return;
     if (at(t->slot)[0] && slot_serial(t->slot) == t->serial && own_entity(item_holder(t->slot)))
         return;
     item_drop_here(t);
+}
+
+/* ── shots ──
+ *
+ * ent_player_gun_fire (0x1A0260, player*) fires the vacuum's item itself
+ * (out of the list, launched) or, for some, a new item (ent_item_spawn,
+ * returning to 0x1A07D1). Only a character's own machine fires it: there
+ * the fire's projectiles go to the others (SHOT for a synced item, FIRE for
+ * a new one), which fly them too, so a hit lands where the victim's own
+ * machine sees it (its hp, hit-stun and knockback are then that machine's
+ * state). Another machine's character never fires here. */
+#define VA_FIRE         0x001A0260u
+#define RET_FIRE_SPAWN  0x001A07D1u
+#define FIRE_NEW_MAX    8
+
+static int s_fire_e = -1;               /* an own character's fire runs */
+static uint32_t s_fire_held[ENT_HELD_MAX], s_fire_new[FIRE_NEW_MAX];
+static int s_fire_n, s_fire_new_n;
+
+static void shot_send(uint8_t op, int h, uint16_t host_serial, int entity, uint32_t slot)
+{
+    struct np_item it;
+    uint8_t blob[NP_ITEM_BYTES];
+    const uint8_t *e = at(slot);
+
+    memset(&it, 0, sizeof it);
+    it.op = op;
+    it.host_slot = (uint8_t)h;
+    it.serial = host_serial;
+    it.entity = (uint8_t)entity;
+    it.type = e[2];
+    it.variant = e[7];
+    memcpy(it.pos, e + 0x14, 12);
+    memcpy(it.slot, e, NP_ITEM_SLOT);
+    if (np_item_pack(&it, blob, sizeof blob)) {
+        np_send_item(blob, sizeof blob);
+        s_shots_sent++;
+    }
+}
+
+static void fire_pre(struct xbox_mod_call *c, void *user)
+{
+    uint32_t arg = XBOX_MOD_ARG32(s_api, c, 0);
+    int e = np_entity_index(VA_PLAYERS, &arg, 1);
+
+    (void)user;
+    s_fire_e = -1;
+    if (!items_on() || e < 0)
+        return;
+    if (!own_entity(e)) {
+        if (remote_port_of(e / NP_MEMBERS) >= 0) {
+            c->eax = 0;
+            c->skip = 1;
+            s_fires_skipped++;
+        }
+        return;
+    }
+    s_fire_e = e;
+    s_fire_n = ent_held_n(e);
+    for (int i = 0; i < s_fire_n; i++)
+        s_fire_held[i] = rd32(ent_va(e) + ENT_HELD + 4u * (uint32_t)i);
+    s_fire_new_n = 0;
+}
+
+static void fire_post(struct xbox_mod_call *c, void *user)
+{
+    int e = s_fire_e, n;
+
+    (void)c, (void)user;
+    s_fire_e = -1;
+    if (e < 0 || !items_on())
+        return;
+    n = ent_held_n(e);
+    for (int i = 0; i < s_fire_n; i++) {
+        uint32_t slot = s_fire_held[i];
+        int still = 0, h;
+
+        for (int j = 0; j < n && !still; j++)
+            still = rd32(ent_va(e) + ENT_HELD + 4u * (uint32_t)j) == slot;
+        if (still || !pool_slot(slot) || !at(slot)[0])
+            continue;
+        for (h = 0; h < (int)ITEM_SLOTS; h++)
+            if (s_isync[h].live && s_isync[h].slot == slot && slot_serial(slot) == s_isync[h].serial)
+                break;
+        if (h < (int)ITEM_SLOTS) {
+            struct item_sync *t = &s_isync[h];
+
+            t->holder = -1;
+            t->shot = 1;
+            t->winner = (int8_t)e;
+            shot_send(NP_ITEM_SHOT, h, t->host_serial, e, slot);
+        } else {
+            shot_send(NP_ITEM_FIRE, 0, 0, e, slot);
+        }
+    }
+    for (int i = 0; i < s_fire_new_n; i++)
+        if (at(s_fire_new[i])[0])
+            shot_send(NP_ITEM_FIRE, 0, 0, e, s_fire_new[i]);
+}
+
+/* ent_item_spawn's post, during an own fire: its new projectile. */
+static void fire_spawned(const struct xbox_mod_call *c)
+{
+    if (s_fire_e >= 0 && rd32(c->esp) == RET_FIRE_SPAWN && pool_slot(c->eax) && s_fire_new_n < FIRE_NEW_MAX)
+        s_fire_new[s_fire_new_n++] = c->eax;
+}
+
+/* Another machine's shot: the synced item becomes that projectile here
+ * (out of whichever vacuum holds it here), or a copy spawns. */
+static void item_shot_here(const struct np_item *it)
+{
+    struct item_sync *t = &s_isync[it->host_slot];
+
+    if (it->op == NP_ITEM_SHOT && t->live && t->host_serial == it->serial && at(t->slot)[0] &&
+        slot_serial(t->slot) == t->serial) {
+        uint8_t *e = at(t->slot);
+        int h = item_holder(t->slot);
+
+        if (h >= 0)
+            item_unhold(h, t->slot);
+        memcpy(e + 1, it->slot + 1, 0xE - 1);
+        memcpy(e + 0x10, it->slot + 0x10, NP_ITEM_SLOT - 0x10);
+        memcpy(t->state, e + 1, sizeof t->state);
+        t->holder = -1;
+        t->shot = 1;
+        t->winner = (int8_t)it->entity;
+        s_shots_here++;
+        return;
+    }
+    if (item_spawn_copy(it))
+        s_shots_here++;
 }
 
 /* The host's ruling: entity took the item. Anyone else here holding it, or
@@ -1750,6 +1921,8 @@ static void item_sync_frame(void)
                 item_rule(it.host_slot, it.serial, it.entity);
             else if (it.op == NP_ITEM_TAKEN && my > 0)
                 item_taken_here(it.host_slot, it.serial, it.entity);
+            else if ((it.op == NP_ITEM_SHOT || it.op == NP_ITEM_FIRE) && !own_entity(it.entity))
+                item_shot_here(&it);
         }
     if (!on)
         return;
@@ -1766,7 +1939,7 @@ static void item_sync_frame(void)
              * Another machine's character firing its copy here says nothing:
              * that machine says it. */
             t->live = 0;
-            if (t->holder >= 0 ? own_entity(t->holder) : my == 0) {
+            if (!t->shot && (t->holder >= 0 ? own_entity(t->holder) : my == 0)) {
                 item_send(NP_ITEM_GONE, h, t->host_serial, -1);
                 s_items_gone++;
             }
@@ -1806,9 +1979,11 @@ static void item_sync_frame(void)
     }
     if (s_frame % 600 == 0)
         s_api->log(&s_mod, "items: %u sent, %u spawned, %u freed, %u gone sent, %u drops skipped, %u lost;"
-                   " %u claimed, %u ruled (host), %u taken from here",
+                   " %u claimed, %u ruled (host), %u taken from here; shots %u sent, %u here,"
+                   " %u remote fires skipped",
                    s_items_sent, s_items_spawned, s_items_freed, s_items_gone, s_drops_skipped,
-                   np_items_dropped(), s_items_claimed, s_items_ruled, s_items_taken);
+                   np_items_dropped(), s_items_claimed, s_items_ruled, s_items_taken, s_shots_sent,
+                   s_shots_here, s_fires_skipped);
 }
 
 /* A client in a match: the host drops the items. */
@@ -1897,6 +2072,7 @@ static void item_spawn_post(struct xbox_mod_call *c, void *user)
 
     (void)user;
     item_host_dropped(c);
+    fire_spawned(c);
     if (!item_diag_on())
         return;
     ret = rd32(c->esp);
@@ -2194,7 +2370,7 @@ static int init(const struct xbox_mod_api *api)
         if (!api->hook(VA_CAM_LOOKUP, cam_lookup_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
             missing++;
         for (size_t i = 0; i < sizeof k_view_readers / sizeof k_view_readers[0]; i++)
-            if (!api->hook(k_view_readers[i], reader_pre, reader_post, 0, NULL))
+            if (!api->hook(k_view_readers[i], reader_pre, reader_post, 0, (void *)(uintptr_t)k_view_readers[i]))
                 missing++;
         if (missing)
             api->log(&s_mod, "%d view hooks missing: the own view may show player 1's camera and HUD",
@@ -2210,6 +2386,8 @@ static int init(const struct xbox_mod_api *api)
     if (!api->hook(VA_ITEM_SPAWN, NULL, item_spawn_post, 0, NULL)
         || !api->hook(VA_ITEM_FREE, item_free_pre, NULL, 0, NULL))
         api->log(&s_mod, "no hook on the item spawn or free: no spawn: or free: lines");
+    if (!api->hook(VA_FIRE, fire_pre, fire_post, XBOX_MOD_HOOK_MAY_SKIP, NULL))
+        api->log(&s_mod, "the hook slot 0x001A0260 is missing (game.toml [mods] hook_functions): shots stay local");
     if (!api->hook(VA_ITEM_DROPS, item_drops_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
         api->log(&s_mod, "no hook on the item drops (0x%08X): every machine drops its own items",
                  VA_ITEM_DROPS);

@@ -25,7 +25,7 @@
 #include <stdint.h>
 
 #define NP_MAGIC        0x4E325842u     /* "BX2N" */
-#define NP_VERSION      7u
+#define NP_VERSION      8u
 #define NP_PORTS        4
 #define NP_PAD_BYTES    18              /* the title's XINPUT_GAMEPAD packing */
 #define NP_NAME         16
@@ -160,8 +160,12 @@ int np_match_parse(const uint8_t *blob, size_t n, struct np_match *m);
 #define NP_ITEM_BYTES   (12u + 12u + 12u + NP_ITEM_SLOT)
 /* SPAWN and GONE as above. TAKE: a machine's own character picked the
  * item up (entity), a claim to the host. TAKEN: the host's ruling, the
- * first claim; every machine keeps the item only with that entity. */
-enum { NP_ITEM_SPAWN = 1, NP_ITEM_GONE = 2, NP_ITEM_TAKE = 3, NP_ITEM_TAKEN = 4 };
+ * first claim; every machine keeps the item only with that entity.
+ * SHOT: entity fired the synced item (host_slot): slot is the projectile
+ * as it left. FIRE: entity's shot was a new item (no host slot): spawn
+ * that slot. */
+enum { NP_ITEM_SPAWN = 1, NP_ITEM_GONE = 2, NP_ITEM_TAKE = 3, NP_ITEM_TAKEN = 4, NP_ITEM_SHOT = 5,
+       NP_ITEM_FIRE = 6 };
 
 struct np_item {
     uint8_t op;                         /* NP_ITEM_SPAWN or NP_ITEM_GONE */

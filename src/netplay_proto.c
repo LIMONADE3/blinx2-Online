@@ -179,7 +179,7 @@ size_t np_item_pack(const struct np_item *it, uint8_t *out, size_t cap)
 
 int np_item_parse(const uint8_t *blob, size_t n, struct np_item *it)
 {
-    if (n < NP_ITEM_BYTES || blob[0] < NP_ITEM_SPAWN || blob[0] > NP_ITEM_TAKEN)
+    if (n < NP_ITEM_BYTES || blob[0] < NP_ITEM_SPAWN || blob[0] > NP_ITEM_FIRE)
         return 0;
     it->op = blob[0];
     it->host_slot = blob[1];
