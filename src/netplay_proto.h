@@ -25,15 +25,18 @@
 #include <stdint.h>
 
 #define NP_MAGIC        0x4E325842u     /* "BX2N" */
-#define NP_VERSION      5u
+#define NP_VERSION      6u
 #define NP_PORTS        4
 #define NP_PAD_BYTES    18              /* the title's XINPUT_GAMEPAD packing */
 #define NP_NAME         16
 /* A player record, and the stride between them: the stage setup steps its
  * camera targets by 0xC30 from 0xCD2440 (0x618F4). The symbols' "0x30C"
  * counts dwords; read as bytes it put "player 2" inside player 1. */
-#define NP_RECORD       0xC30u
-#define NP_MAX_FIELDS   32
+#define NP_RECORD       0xC30u          /* a VS player's team: NP_MEMBERS entities */
+#define NP_ENTITY       0x30Cu          /* one character (ent_player, 0xCD2440 + i * 0x30C) */
+#define NP_MEMBERS      4               /* entity 4k is player k's own character, 4k+1..4k+3
+                                           its teammates (the entity's id byte / 4 is the player) */
+#define NP_MAX_FIELDS   64              /* a team: 4 members x their fields */
 #define NP_MAX_MSG      2048            /* a whole record fits, with room */
 /* Not 27015: that is Steam's game-server port, and another program
  * listening there took the joins on Windows (where SO_REUSEADDR let both
@@ -49,7 +52,9 @@ enum np_type {
     NP_REFUSE  = 6,     /* H->C: reason u8 (NP_REFUSE_*), then the host closes */
     NP_BYE     = 7,     /* any: nothing */
     NP_GO      = 8,     /* H->C: the host started; seed u32 (the menus' shared rand) */
-    NP_MATCH   = 9      /* H->C: seq u32, then an np_match blob: the host's match state */
+    NP_MATCH   = 9,     /* H->C: seq u32, then an np_match blob: the host's match state */
+    NP_STATUS  = 10,    /* any: port u8, seq u32, the player's status block (loadout, gold) */
+    NP_ITEM    = 11     /* any: an np_item blob; the host relays a client's to the others */
 };
 
 enum { NP_REFUSE_FULL = 1, NP_REFUSE_VERSION = 2, NP_REFUSE_MAGIC = 3, NP_REFUSE_STARTED = 4 };
@@ -76,6 +81,15 @@ size_t np_state_pack(const uint8_t *record, const struct np_field *f, int n,
  * checked before any byte is written: returns the fields written, or -1
  * (nothing written) on a malformed blob or a field outside the record. */
 int np_state_apply(const uint8_t *blob, size_t n, uint8_t *record, size_t rec_size);
+/* The same for the fields that lie wholly in [lo, hi) only (one member of a
+ * team blob): returns the fields written, or -1 on a malformed blob. */
+int np_state_apply_range(const uint8_t *blob, size_t n, uint8_t *record, size_t rec_size,
+                         size_t lo, size_t hi);
+
+/* A member's field list repeated for every member of a team, each copy
+ * NP_ENTITY further: n fields in, n * NP_MEMBERS out (at most max). Fields
+ * past NP_ENTITY are dropped. Returns the count. */
+int np_fields_team(const struct np_field *member, int n, struct np_field *out, int max);
 
 /* A message into out (type, payload): returns the bytes, 0 when it does
  * not fit or the payload is over NP_MAX_MSG. */
@@ -134,6 +148,30 @@ size_t np_match_pack(const struct np_match *m, uint8_t *out, size_t cap);
 /* Read a blob: 1 when it is a whole one, else 0 and *m untouched. */
 int np_match_parse(const uint8_t *blob, size_t n, struct np_match *m);
 
+/* ── the items the host spawns ──
+ *
+ * In a VS match only the host runs the item drops (sub_000929A0); each
+ * spawn goes to the clients, which spawn the same item through
+ * ent_item_spawn and copy the host's slot over theirs. When a synced item
+ * is gone on any machine (picked up, vacuumed, expired) it says so, and
+ * the others free theirs. An item is named by the host's slot and the
+ * spawn serial there. */
+#define NP_ITEM_SLOT    0x6Cu           /* an item pool slot */
+#define NP_ITEM_BYTES   (12u + 12u + 12u + NP_ITEM_SLOT)
+enum { NP_ITEM_SPAWN = 1, NP_ITEM_GONE = 2 };
+
+struct np_item {
+    uint8_t op;                         /* NP_ITEM_SPAWN or NP_ITEM_GONE */
+    uint8_t host_slot;                  /* the slot on the host */
+    uint16_t serial;                    /* the slot's serial (+0xE) on the host */
+    uint8_t type, variant, has_vel;     /* ent_item_spawn's type and variant; a velocity given */
+    uint32_t pos[3], vel[3];            /* the spawn's position and velocity, floats' bits */
+    uint8_t slot[NP_ITEM_SLOT];         /* SPAWN: the host's slot right after the spawn */
+};
+
+size_t np_item_pack(const struct np_item *it, uint8_t *out, size_t cap);
+int np_item_parse(const uint8_t *blob, size_t n, struct np_item *it);
+
 /* ── which machine owns which character ── */
 
 /* The port of player record k in a VS session of n players: the game's
@@ -173,6 +211,19 @@ static inline int np_record_index(uint32_t base, const uint32_t *cand, int n)
         uint32_t v = cand[i];
         if (v >= base && v < base + NP_PORTS * NP_RECORD && (v - base) % NP_RECORD == 0)
             return (int)((v - base) / NP_RECORD);
+    }
+    return -1;
+}
+
+/* The entity a hooked call is about: the first candidate that is an
+ * entity's start (base + e * NP_ENTITY, e < NP_PORTS * NP_MEMBERS).
+ * Returns e (its team e / NP_MEMBERS, member e % NP_MEMBERS), or -1. */
+static inline int np_entity_index(uint32_t base, const uint32_t *cand, int n)
+{
+    for (int i = 0; i < n; i++) {
+        uint32_t v = cand[i];
+        if (v >= base && v < base + NP_PORTS * NP_RECORD && (v - base) % NP_ENTITY == 0)
+            return (int)((v - base) / NP_ENTITY);
     }
     return -1;
 }

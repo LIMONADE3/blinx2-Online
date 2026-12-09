@@ -72,6 +72,18 @@ size_t np_get_state(int port, uint8_t *out, size_t cap, uint32_t *seq);
 void np_send_match(const uint8_t *blob, size_t n);
 size_t np_get_match(uint8_t *out, size_t cap, uint32_t *seq);
 
+/* This machine's player status block (loadout, gold), and the latest from
+ * another port (0 when none); latest wins, as the state. */
+void np_send_status(uint32_t seq, const uint8_t *blob, size_t n);
+size_t np_get_status(int port, uint8_t *out, size_t cap, uint32_t *seq);
+
+/* Item events (an np_item blob, NP_ITEM_BYTES): sent to every other
+ * machine (the host relays a client's), and queued in order on each,
+ * never merged. np_next_item takes the oldest: 1, or 0 when none. */
+void np_send_item(const uint8_t *blob, size_t n);
+int np_next_item(uint8_t *out, size_t cap);
+uint32_t np_items_dropped(void);        /* events lost to a full queue */
+
 /* A line for the player ("Sam joined as player 2"); 0 when none waits. */
 int np_next_event(char *out, size_t cap);
 

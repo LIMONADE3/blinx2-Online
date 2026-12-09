@@ -115,6 +115,15 @@ static uint8_t s_match[NP_MAX_MSG];
 static size_t s_match_n;
 static uint32_t s_match_seq;
 
+static uint8_t s_status[NP_PORTS][NP_MAX_MSG];
+static size_t s_status_n[NP_PORTS];
+static uint32_t s_status_seq[NP_PORTS];
+
+#define ITEMS_QUEUED 256
+static uint8_t s_items[ITEMS_QUEUED][NP_ITEM_BYTES];
+static int s_items_head, s_items_n;
+static uint32_t s_items_dropped;
+
 static uint8_t s_sent_pad[NP_PAD_BYTES];
 static int s_pad_quiet;
 
@@ -327,6 +336,86 @@ void np_send_match(const uint8_t *blob, size_t n)
     unlock();
 }
 
+void np_send_status(uint32_t seq, const uint8_t *blob, size_t n)
+{
+    uint8_t p[NP_MAX_MSG];
+
+    if (n + 5 > sizeof p - 1)
+        return;
+    lock();
+    if (s_running && s_my_port >= 0) {
+        p[0] = (uint8_t)s_my_port;
+        np_put32(p + 1, seq);
+        memcpy(p + 5, blob, n);
+        queue_all(NP_STATUS, p, n + 5, NULL);
+    }
+    unlock();
+}
+
+size_t np_get_status(int port, uint8_t *out, size_t cap, uint32_t *seq)
+{
+    size_t n = 0;
+
+    if (port < 0 || port >= NP_PORTS)
+        return 0;
+    lock();
+    if (s_running && s_status_n[port] && s_status_n[port] <= cap) {
+        n = s_status_n[port];
+        memcpy(out, s_status[port], n);
+        if (seq)
+            *seq = s_status_seq[port];
+    }
+    unlock();
+    return n;
+}
+
+static void item_queue_locked(const uint8_t *blob)
+{
+    if (s_items_n == ITEMS_QUEUED) {
+        s_items_dropped++;
+        return;
+    }
+    memcpy(s_items[(s_items_head + s_items_n) % ITEMS_QUEUED], blob, NP_ITEM_BYTES);
+    s_items_n++;
+}
+
+void np_send_item(const uint8_t *blob, size_t n)
+{
+    if (n != NP_ITEM_BYTES)
+        return;
+    lock();
+    if (s_running && s_my_port >= 0)
+        queue_all(NP_ITEM, blob, n, NULL);
+    unlock();
+}
+
+int np_next_item(uint8_t *out, size_t cap)
+{
+    int have = 0;
+
+    if (cap < NP_ITEM_BYTES)
+        return 0;
+    lock();
+    if (s_items_n) {
+        memcpy(out, s_items[s_items_head], NP_ITEM_BYTES);
+        s_items_head = (s_items_head + 1) % ITEMS_QUEUED;
+        s_items_n--;
+        have = 1;
+    }
+    unlock();
+    return have;
+}
+
+uint32_t np_items_dropped(void)
+{
+    uint32_t n;
+
+    lock();
+    n = s_items_dropped;
+    unlock();
+    return n;
+}
+
 size_t np_get_match(uint8_t *out, size_t cap, uint32_t *seq)
 {
     size_t n = 0;
@@ -389,6 +478,7 @@ static void forget_port_locked(int port)
     s_names[port][0] = '\0';
     memset(s_pad[port], 0, NP_PAD_BYTES);
     s_state_n[port] = 0;
+    s_status_n[port] = 0;
 }
 
 static void close_link_locked(struct link *l, const char *why)
@@ -493,6 +583,18 @@ static void host_message(struct link *l, uint8_t type, const uint8_t *p, size_t 
         memcpy(fwd, p, n);
         fwd[0] = (uint8_t)l->port;
         queue_all(NP_STATE, fwd, n, l);
+    } else if (type == NP_STATUS && n >= 5 && n - 5 <= sizeof s_status[0]) {
+        uint8_t fwd[NP_MAX_MSG];
+
+        memcpy(s_status[l->port], p + 5, n - 5);
+        s_status_n[l->port] = n - 5;
+        s_status_seq[l->port] = np_get32(p + 1);
+        memcpy(fwd, p, n);
+        fwd[0] = (uint8_t)l->port;
+        queue_all(NP_STATUS, fwd, n, l);
+    } else if (type == NP_ITEM && n == NP_ITEM_BYTES) {
+        item_queue_locked(p);
+        queue_all(NP_ITEM, p, n, l);
     } else if (type == NP_BYE) {
         close_link_locked(l, "said goodbye");
     }
@@ -517,6 +619,7 @@ static void client_message(struct link *l, uint8_t type, const uint8_t *p, size_
                 event_locked("player %d left", q + 1);
                 memset(s_pad[q], 0, NP_PAD_BYTES);
                 s_state_n[q] = 0;
+                s_status_n[q] = 0;
             }
         }
         s_mask = now;
@@ -527,6 +630,13 @@ static void client_message(struct link *l, uint8_t type, const uint8_t *p, size_
         memcpy(s_state[p[0]], p + 5, n - 5);
         s_state_n[p[0]] = n - 5;
         s_state_seq[p[0]] = np_get32(p + 1);
+    } else if (type == NP_STATUS && n >= 5 && p[0] < NP_PORTS && p[0] != s_my_port
+               && n - 5 <= sizeof s_status[0]) {
+        memcpy(s_status[p[0]], p + 5, n - 5);
+        s_status_n[p[0]] = n - 5;
+        s_status_seq[p[0]] = np_get32(p + 1);
+    } else if (type == NP_ITEM && n == NP_ITEM_BYTES) {
+        item_queue_locked(p);
     } else if (type == NP_MATCH && n >= 1 && n <= sizeof s_match) {
         memcpy(s_match, p, n);
         s_match_n = n;
@@ -986,6 +1096,9 @@ int np_start(const struct np_config *cfg)
     memset(s_state_n, 0, sizeof s_state_n);
     s_match_n = 0;
     s_match_seq = 0;
+    memset(s_status_n, 0, sizeof s_status_n);
+    s_items_head = s_items_n = 0;
+    s_items_dropped = 0;
     memset(&s_stats, 0, sizeof s_stats);
     for (int i = 0; i < MAX_LINKS; i++) {
         memset(&s_links[i], 0, sizeof s_links[i]);

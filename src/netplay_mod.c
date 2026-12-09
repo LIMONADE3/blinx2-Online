@@ -127,10 +127,13 @@
 #define CAM_TARGET       0x78u          /* cam_state: the followed object */
 #define TEAM_MODE_VS     3u
 
-#define DEFAULT_FIELDS "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4"
+/* One character's fields (an entity of NP_ENTITY bytes); every member of
+ * the team sends them: movement, then the weapon in hand (+0x3E), hit-stun
+ * (+0x60), hp (+0x6C) and ammo and capacity (+0x209). */
+#define DEFAULT_FIELDS "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4,0x3E+1,0x60+1,0x6C+2,0x209+2"
 #define STALE_FRAMES   30               /* no new state for this long: let go */
 
-enum { SET_ENABLE, SET_PROMPT, SET_MATCH_INPUT, SET_REMOTE, SET_VIEW, SET_ROUND, SET_N };
+enum { SET_ENABLE, SET_PROMPT, SET_MATCH_INPUT, SET_REMOTE, SET_VIEW, SET_ROUND, SET_ITEMS, SET_N };
 enum { MI_NONE, MI_RELAY };
 enum { RM_OVERWRITE, RM_SKIP };
 enum { VIEW_OWN, VIEW_SPLIT };
@@ -165,6 +168,10 @@ static const struct xbox_mod_setting k_set[SET_N] = {
     [SET_ROUND] = { "host_round", NULL, NULL, NULL, "Host runs the round",
       "on: the host's timer, round and scores are the match's: the other machines"
       " follow them. off: every machine keeps its own.",
+      NULL, XBOX_SET_ENUM, ENHANCE_LIVE, 0, 1, 0, 0, 0, k_offon },
+    [SET_ITEMS] = { "items", NULL, NULL, NULL, "Host drops the items",
+      "on: only the host drops the match's items and the others spawn the same ones;"
+      " an item picked up on one machine is gone on all. off: every machine drops its own.",
       NULL, XBOX_SET_ENUM, ENHANCE_LIVE, 0, 1, 0, 0, 0, k_offon },
 };
 
@@ -219,6 +226,11 @@ static int s_stage_seen;                /* a stage setup ran since the last load
 #define VA_STAGE         0x00B87168u    /* the stage being set up */
 static struct np_field s_fields[NP_MAX_FIELDS];
 static int s_n_fields;
+static struct np_field s_team_fields[NP_MAX_FIELDS];   /* s_fields for every member */
+static int s_n_team_fields;
+#define NP_ENTITIES (NP_PORTS * NP_MEMBERS)
+static uint32_t s_ent_hooked_at[NP_ENTITIES];          /* s_frame + 1 of its last hooked update */
+static uint32_t s_ent_hooked_n[NP_ENTITIES];
 static int s_owners[NP_PORTS];
 static int s_have_owners;
 static uint32_t s_frame;
@@ -283,9 +295,10 @@ static int fresh(int port, uint8_t *blob, size_t cap, size_t *n)
     return s_frame - s_seen_at[port] <= STALE_FRAMES;
 }
 
-/* The record a hooked ent_player_update is about, from whichever register
- * or argument carries it. */
-static int hooked_record(const struct xbox_mod_call *c)
+/* The entity a hooked ent_player_update is about, from whichever register
+ * or argument carries it: its team is e / NP_MEMBERS, the member e %
+ * NP_MEMBERS (0: the player's own character). */
+static int hooked_entity(const struct xbox_mod_call *c)
 {
     uint32_t cand[4];
     int n = 0;
@@ -294,7 +307,25 @@ static int hooked_record(const struct xbox_mod_call *c)
     cand[n++] = XBOX_MOD_ARG32(s_api, c, 0);
     if (s_api->version >= 12)
         cand[n++] = c->in_eax;
-    return np_record_index(VA_PLAYERS, cand, n);
+    return np_entity_index(VA_PLAYERS, cand, n);
+}
+
+/* The record (team) of a player's own character, as before teammates:
+ * k for entity 4k, else -1. */
+static int hooked_record(const struct xbox_mod_call *c)
+{
+    int e = hooked_entity(c);
+
+    return e >= 0 && e % NP_MEMBERS == 0 ? e / NP_MEMBERS : -1;
+}
+
+/* Writes entity e's part of its team's latest state; 1 when written. */
+static int apply_entity(int e, const uint8_t *blob, size_t n)
+{
+    int k = e / NP_MEMBERS, m = e % NP_MEMBERS;
+
+    return np_state_apply_range(blob, n, at(VA_PLAYERS + (uint32_t)k * NP_RECORD), NP_RECORD,
+                                (size_t)m * NP_ENTITY, (size_t)(m + 1) * NP_ENTITY) >= 0;
 }
 
 static int remote_port_of(int k)
@@ -405,20 +436,25 @@ static void update_pre(struct xbox_mod_call *c, void *user)
 {
     uint8_t blob[NP_MAX_MSG];
     size_t n;
-    int k, port;
+    int k, e, port;
 
     (void)user;
     s_updates_frame = s_frame;
+    e = hooked_entity(c);
     k = hooked_record(c);
     if (k >= 0 && k < NP_PORTS)
         s_n_updates[k]++;
+    if (e >= 0) {
+        s_ent_hooked_at[e] = s_frame + 1;
+        s_ent_hooked_n[e]++;
+    }
     s_lookup_k = s_view_on && k >= 0 && k != s_remap_to ? k : -1;
-    if (!s_in_match || s_api->setting(&k_desc, SET_REMOTE) != RM_SKIP)
+    if (!s_in_match || e < 0 || s_api->setting(&k_desc, SET_REMOTE) != RM_SKIP)
         return;
-    port = remote_port_of(k);
+    port = remote_port_of(e / NP_MEMBERS);
     if (port < 0 || !fresh(port, blob, sizeof blob, &n))
         return;
-    if (np_state_apply(blob, n, at(VA_PLAYERS + (uint32_t)k * NP_RECORD), NP_RECORD) >= 0)
+    if (apply_entity(e, blob, n))
         s_applied[port]++;
     c->eax = 0;
     c->skip = 1;
@@ -434,12 +470,32 @@ static void update_post(struct xbox_mod_call *c, void *user)
     s_lookup_k = -1;
     if (!s_in_match || c->skip)
         return;
-    k = hooked_record(c);
-    port = remote_port_of(k);
+    k = hooked_entity(c);
+    if (k < 0)
+        return;
+    port = remote_port_of(k / NP_MEMBERS);
     if (port < 0 || !fresh(port, blob, sizeof blob, &n))
         return;
-    if (np_state_apply(blob, n, at(VA_PLAYERS + (uint32_t)k * NP_RECORD), NP_RECORD) >= 0)
+    if (apply_entity(k, blob, n))
         s_applied[port]++;
+}
+
+/* Teammates whose update this hook never sees (another update function, or
+ * none while they wait): once a frame, every remote entity not updated
+ * through the hook in the last STALE_FRAMES frames gets its state here. */
+static void apply_unhooked(void)
+{
+    uint8_t blob[NP_MAX_MSG];
+    size_t n;
+
+    for (int e = 0; e < NP_ENTITIES && e / NP_MEMBERS < n_players(); e++) {
+        int port = remote_port_of(e / NP_MEMBERS);
+
+        if (port < 0 || (s_ent_hooked_at[e] && s_frame + 1 - s_ent_hooked_at[e] <= STALE_FRAMES))
+            continue;
+        if (fresh(port, blob, sizeof blob, &n) && apply_entity(e, blob, n))
+            s_applied[port]++;
+    }
 }
 
 static void log_players(void)
@@ -707,8 +763,12 @@ void netplay_view_remap_end(void)
         remap_leave();
 }
 
+static void item_sync_reset(void);
+
 void netplay_stage_setup(void)
 {
+    if (s_api && s_ready)
+        item_sync_reset();      /* the setup clears the item pool */
     if (s_api && s_ready && np_role() != NP_OFF) {
         s_stage_seen = 1;
         s_api->log(&s_mod, "stage setup: stage %u, team mode %u, players %u, view count %u",
@@ -1383,12 +1443,312 @@ static int item_count(uint32_t ret, uint8_t type, uint8_t kind)
     return 1;
 }
 
+/* ── the host's items (docs/netplay.md) ──
+ *
+ * The VS drops (sub_000929A0) pick a type and a place with rand, which is
+ * each machine's own in a match, so each machine dropped different items.
+ * Now only the host runs them: a client's call is skipped, and each item
+ * the host drops reaches the clients, which spawn it through
+ * ent_item_spawn and copy the host's slot over theirs. Every machine
+ * watches the synced items: one gone there (picked up, vacuumed, expired)
+ * is announced, and the others free theirs. */
+#define VA_ITEM_DROPS     0x000929A0u   /* sub_000929A0: the VS item drops */
+#define RET_ITEM_DROP     0x00093036u   /* its ent_item_spawn call returns here */
+#define VA_ITEM_FREE_A    0x00091F10u   /* ent_item_free's steps: cdecl(slot) */
+#define VA_ITEM_FREE_B    0x00163080u   /*  ... edx = slot */
+#define VA_ITEM_COUNT     0x00B5C918u   /*  ... the count it lowers */
+#define VA_ITEM_LINKS     0x00E21674u   /*  ... 0x34-byte entries naming an item */
+#define VA_ITEM_LINKS_END 0x00E22374u
+#define GUEST_TOP         0x04000000u   /* a pointer argument below this is guest memory */
+#define ITEM_STATE_LOGS   60
+
+struct item_sync {
+    uint8_t live;
+    uint16_t host_serial;               /* the item's serial on the host */
+    uint32_t slot;                      /* its slot here */
+    uint16_t serial;                    /* and the serial here */
+    uint8_t state[8];                   /* bytes 1-8 last seen, for the item state: lines */
+};
+static struct item_sync s_isync[ITEM_SLOTS];    /* by the host's slot */
+static uint32_t s_guest_block;
+static uint32_t s_items_sent, s_items_spawned, s_items_freed, s_items_gone, s_drops_skipped;
+static int s_item_states_logged, s_item_spawn_failed;
+
+static int items_on(void)
+{
+    return s_in_match && np_role() != NP_OFF && s_api->setting(&k_desc, SET_ITEMS);
+}
+
+static int pool_slot(uint32_t va)
+{
+    return va >= VA_ITEMS && va < VA_ITEMS + ITEM_SLOTS * ITEM_SIZE && (va - VA_ITEMS) % ITEM_SIZE == 0;
+}
+
+static uint16_t slot_serial(uint32_t slot)
+{
+    return (uint16_t)(at(slot)[0xE] | at(slot)[0xF] << 8);
+}
+
+static void item_sync_reset(void)
+{
+    memset(s_isync, 0, sizeof s_isync);
+}
+
+static void item_remember(int host_slot, uint16_t host_serial, uint32_t slot)
+{
+    struct item_sync *t = &s_isync[host_slot];
+
+    t->live = 1;
+    t->host_serial = host_serial;
+    t->slot = slot;
+    t->serial = slot_serial(slot);
+    memcpy(t->state, at(slot) + 1, sizeof t->state);
+}
+
+/* ent_item_free (0x79D30) takes the slot in ESI, which guest_call cannot
+ * set: its four steps, in its order. */
+static void item_free_slot(uint32_t slot)
+{
+    uint8_t *e = at(slot);
+    uint32_t args[1] = { slot };
+    struct xbox_guest_args a = { 0, 0, 0, args, 1 };
+    struct xbox_guest_args b = { 0, 0, slot, NULL, 0 };
+
+    if (!e[0])
+        return;
+    if (e[5] & 8)
+        for (uint32_t va = VA_ITEM_LINKS; va < VA_ITEM_LINKS_END; va += 0x34)
+            if (rd32(va) == slot) {
+                XBOX_MOD_MEM32(s_api, va) = 0;
+                break;
+            }
+    s_api->guest_call(VA_ITEM_FREE_A, &a, NULL);
+    e[0] = 0;
+    s_api->guest_call(VA_ITEM_FREE_B, &b, NULL);
+    XBOX_MOD_MEM32(s_api, VA_ITEM_COUNT) = rd32(VA_ITEM_COUNT) - 1;
+}
+
+/* The host: one of its drops spawned (ent_item_spawn's post). */
+static void item_host_dropped(const struct xbox_mod_call *c)
+{
+    struct np_item it;
+    uint8_t blob[NP_ITEM_BYTES];
+    uint32_t slot = c->eax, src, vel;
+
+    if (rd32(c->esp) != RET_ITEM_DROP || !items_on() || np_my_port() != 0 || !pool_slot(slot))
+        return;
+    memset(&it, 0, sizeof it);
+    it.op = NP_ITEM_SPAWN;
+    it.host_slot = (uint8_t)((slot - VA_ITEMS) / ITEM_SIZE);
+    it.serial = slot_serial(slot);
+    it.type = (uint8_t)XBOX_MOD_ARG32(s_api, c, 2);
+    it.variant = (uint8_t)XBOX_MOD_ARG32(s_api, c, 3);
+    src = XBOX_MOD_ARG32(s_api, c, 0);
+    vel = XBOX_MOD_ARG32(s_api, c, 1);
+    if (src && src < GUEST_TOP - 12)
+        memcpy(it.pos, at(src), 12);
+    else
+        memcpy(it.pos, at(slot + 0x14), 12);
+    if (vel && vel < GUEST_TOP - 12) {
+        memcpy(it.vel, at(vel), 12);
+        it.has_vel = 1;
+    }
+    memcpy(it.slot, at(slot), NP_ITEM_SLOT);
+    if (np_item_pack(&it, blob, sizeof blob)) {
+        np_send_item(blob, sizeof blob);
+        s_items_sent++;
+    }
+    item_remember(it.host_slot, it.serial, slot);
+}
+
+/* A client: the host's drop, spawned here. */
+static void item_spawn_here(const struct np_item *it)
+{
+    uint32_t args[4], slot = 0;
+    struct xbox_guest_args a = { 0, 0, 0, args, 4 };
+    uint8_t *e;
+
+    if (!s_guest_block)
+        s_guest_block = s_api->guest_alloc(&s_mod, 0x1000, 0x1000);
+    if (!s_guest_block)
+        return;
+    memcpy(at(s_guest_block), it->pos, 12);
+    memcpy(at(s_guest_block + 0x10), it->vel, 12);
+    args[0] = s_guest_block;
+    args[1] = it->has_vel ? s_guest_block + 0x10 : 0;
+    args[2] = it->type;
+    args[3] = it->variant;
+    s_api->guest_call(VA_ITEM_SPAWN, &a, &slot);
+    if (!pool_slot(slot)) {
+        if (s_item_spawn_failed++ < 5)
+            s_api->log(&s_mod, "item: the host's type %02X (its slot %u) did not spawn here (%08X)",
+                       it->type, it->host_slot, slot);
+        return;
+    }
+    /* The host's slot over this one: what the spawn drew from rand (the
+     * spin, the drop's variant) is the host's. The used byte and this
+     * machine's serial stay. */
+    e = at(slot);
+    memcpy(e + 1, it->slot + 1, 0xE - 1);
+    memcpy(e + 0x10, it->slot + 0x10, NP_ITEM_SLOT - 0x10);
+    item_remember(it->host_slot, it->serial, slot);
+    s_items_spawned++;
+}
+
+/* Another machine's item is gone: free it here too. */
+static void item_gone_here(const struct np_item *it)
+{
+    struct item_sync *t = &s_isync[it->host_slot];
+
+    if (!t->live || t->host_serial != it->serial)
+        return;
+    t->live = 0;                        /* before the free: not announced back */
+    if (at(t->slot)[0] && slot_serial(t->slot) == t->serial) {
+        item_free_slot(t->slot);
+        s_items_freed++;
+    }
+}
+
+static void item_sync_frame(void)
+{
+    uint8_t blob[NP_ITEM_BYTES];
+    struct np_item it;
+    int on = items_on(), my = np_my_port();
+
+    while (np_next_item(blob, sizeof blob))
+        if (on && np_item_parse(blob, sizeof blob, &it)) {
+            if (it.op == NP_ITEM_SPAWN && my > 0)
+                item_spawn_here(&it);
+            else if (it.op == NP_ITEM_GONE)
+                item_gone_here(&it);
+        }
+    if (!on)
+        return;
+    for (int h = 0; h < (int)ITEM_SLOTS; h++) {
+        struct item_sync *t = &s_isync[h];
+        const uint8_t *e;
+
+        if (!t->live)
+            continue;
+        e = at(t->slot);
+        if (!e[0] || slot_serial(t->slot) != t->serial) {
+            memset(&it, 0, sizeof it);
+            it.op = NP_ITEM_GONE;
+            it.host_slot = (uint8_t)h;
+            it.serial = t->host_serial;
+            t->live = 0;
+            if (np_item_pack(&it, blob, sizeof blob)) {
+                np_send_item(blob, sizeof blob);
+                s_items_gone++;
+            }
+            continue;
+        }
+        /* How a held or vacuumed item looks: bytes 1-8 when they change. */
+        if (memcmp(t->state, e + 1, sizeof t->state)) {
+            if (s_item_states_logged < ITEM_STATE_LOGS) {
+                s_item_states_logged++;
+                s_api->log(&s_mod, "item state: host slot %d type %02X bytes 1-8 %02X%02X%02X%02X%02X%02X%02X%02X"
+                           " -> %02X%02X%02X%02X%02X%02X%02X%02X pos %.1f %.1f %.1f",
+                           h, e[2], t->state[0], t->state[1], t->state[2], t->state[3], t->state[4],
+                           t->state[5], t->state[6], t->state[7], e[1], e[2], e[3], e[4], e[5], e[6],
+                           e[7], e[8], f_of(rd32(t->slot + 0x14)), f_of(rd32(t->slot + 0x18)),
+                           f_of(rd32(t->slot + 0x1C)));
+            }
+            memcpy(t->state, e + 1, sizeof t->state);
+        }
+    }
+    if (s_frame % 600 == 0)
+        s_api->log(&s_mod, "items: %u sent, %u spawned, %u freed, %u gone sent, %u drops skipped, %u lost",
+                   s_items_sent, s_items_spawned, s_items_freed, s_items_gone, s_drops_skipped,
+                   np_items_dropped());
+}
+
+/* A client in a match: the host drops the items. */
+static void item_drops_pre(struct xbox_mod_call *c, void *user)
+{
+    (void)user;
+    if (!items_on() || np_my_port() <= 0)
+        return;
+    s_drops_skipped++;
+    c->eax = 0;
+    c->skip = 1;
+}
+
+/* ── the players' status (loadout, gold) ──
+ *
+ * 0xE9DA40 + p * 0x2A4: gold at +0x14, then a character every 0x98 from
+ * +0x40 (weapon +0x50, ammo +0x53, score +0x4C). Each machine sends its
+ * own player's block when it changes (and every half second), and writes
+ * the others' over its own every frame, but for the scores, which are the
+ * host's (host_round). */
+#define VA_STATUS       0x00E9DA40u
+#define STATUS_SIZE     0x2A4u
+#define STATUS_CHAR     0x40u
+#define STATUS_CHARS    4
+
+static uint8_t s_status_sent[STATUS_SIZE];
+static uint32_t s_status_seq, s_status_at, s_status_applied;
+
+static void status_frame(int my)
+{
+    uint8_t blob[NP_MAX_MSG];
+
+    for (int k = 0; k < n_players(); k++) {
+        uint32_t va = VA_STATUS + (uint32_t)k * STATUS_SIZE;
+        int port = record_port(k);
+
+        if (port == my) {
+            if (memcmp(s_status_sent, at(va), STATUS_SIZE) || s_frame - s_status_at >= 30) {
+                memcpy(s_status_sent, at(va), STATUS_SIZE);
+                np_send_status(++s_status_seq, s_status_sent, STATUS_SIZE);
+                s_status_at = s_frame;
+            }
+            continue;
+        }
+        if (remote_port_of(k) < 0 || np_get_status(port, blob, sizeof blob, NULL) != STATUS_SIZE)
+            continue;
+        /* Everything but the scores: [0, first score), then between them. */
+        {
+            uint32_t from = 0;
+
+            for (int c = 0; c < STATUS_CHARS; c++) {
+                uint32_t score = STATUS_CHAR + (uint32_t)c * VA_VS_MEMBER + VA_VS_SCORE_AT;
+
+                memcpy(at(va + from), blob + from, score - from);
+                from = score + 2;
+            }
+            memcpy(at(va + from), blob + from, STATUS_SIZE - from);
+        }
+        s_status_applied++;
+    }
+}
+
+/* Once a match: which entities the update hook saw, so the log tells
+ * whether the teammates go through ent_player_update. */
+static int s_team_logged;
+static uint32_t s_match_frames;
+
+static void team_log(void)
+{
+    char line[400];
+    int len = 0;
+
+    if (s_team_logged)
+        return;
+    s_team_logged = 1;
+    for (int e = 0; e < NP_ENTITIES && len < (int)sizeof line - 24; e++)
+        len += snprintf(line + len, sizeof line - (size_t)len, " %d:%u", e, s_ent_hooked_n[e]);
+    s_api->log(&s_mod, "team: updates seen per entity (id: count)%s; status %u applied", line,
+               s_status_applied);
+}
+
 static void item_spawn_post(struct xbox_mod_call *c, void *user)
 {
     uint32_t ret, slot, src, vel, type, variant;
     const uint8_t *e;
 
     (void)user;
+    item_host_dropped(c);
     if (!item_diag_on())
         return;
     ret = rd32(c->esp);
@@ -1530,6 +1890,10 @@ static void on_frame(void *user)
         s_trace_have = 0;
         s_view_tried = 0;
         s_api->log(&s_mod, "%s", match ? "VS match: syncing players" : "out of a match");
+        s_team_logged = 0;
+        s_match_frames = 0;
+        memset(s_ent_hooked_n, 0, sizeof s_ent_hooked_n);
+        item_sync_reset();
         if (match)
             log_players();
         else
@@ -1559,8 +1923,8 @@ static void on_frame(void *user)
 
             if (record_port(k) != my)
                 continue;
-            n = np_state_pack(at(VA_PLAYERS + (uint32_t)k * NP_RECORD), s_fields, s_n_fields,
-                              blob, sizeof blob);
+            n = np_state_pack(at(VA_PLAYERS + (uint32_t)k * NP_RECORD), s_team_fields,
+                              s_n_team_fields, blob, sizeof blob);
             if (n)
                 np_send_state(s_frame, blob, n);
             trace_own(k);
@@ -1572,6 +1936,10 @@ static void on_frame(void *user)
             else
                 match_follow();
         }
+        apply_unhooked();
+        status_frame(my);
+        if (++s_match_frames == 180)
+            team_log();
         item_watch();
         item_calls_log();
         if (s_frame % 300 == 0)
@@ -1587,6 +1955,7 @@ static void on_frame(void *user)
         if (!item_diag_on())
             s_n_item_keys = 0;      /* a new VS stage starts a new table */
     }
+    item_sync_frame();
     hud_trace_frame();
     cam_debug();
     card();
@@ -1646,6 +2015,10 @@ static int init(const struct xbox_mod_api *api)
                  DEFAULT_FIELDS);
         s_n_fields = np_fields_parse(DEFAULT_FIELDS, s_fields, NP_MAX_FIELDS);
     }
+    s_n_team_fields = np_fields_team(s_fields, s_n_fields, s_team_fields, NP_MAX_FIELDS);
+    if (s_n_team_fields < s_n_fields * NP_MEMBERS)
+        api->log(&s_mod, "netplay.fields: %d of %d team fields kept (a field past 0x%X, or over %d)",
+                 s_n_team_fields, s_n_fields * NP_MEMBERS, NP_ENTITY, NP_MAX_FIELDS);
     {
         int n = np_owners_parse(owners, s_owners);
         if (n < 0)
@@ -1689,6 +2062,9 @@ static int init(const struct xbox_mod_api *api)
     if (!api->hook(VA_ITEM_SPAWN, NULL, item_spawn_post, 0, NULL)
         || !api->hook(VA_ITEM_FREE, item_free_pre, NULL, 0, NULL))
         api->log(&s_mod, "no hook on the item spawn or free: no spawn: or free: lines");
+    if (!api->hook(VA_ITEM_DROPS, item_drops_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
+        api->log(&s_mod, "no hook on the item drops (0x%08X): every machine drops its own items",
+                 VA_ITEM_DROPS);
     if (!api->hook(VA_RAND, rand_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
         api->log(&s_mod, "no hook on rand (0x%08X): the menus' random picks are each machine's own",
                  VA_RAND);

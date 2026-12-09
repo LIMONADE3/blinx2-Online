@@ -185,6 +185,65 @@ int main(void)
         CHECK(np_record_index(base, c3, 2) == 3);
     }
 
+    /* the entity a call is about: teammates are NP_ENTITY apart */
+    {
+        const uint32_t base = 0xCD2440;
+        uint32_t e5[1] = { base + 5 * NP_ENTITY };       /* player 2's first teammate */
+        uint32_t e0[2] = { 0x10, base };
+        uint32_t off[1] = { base + 5 * NP_ENTITY + 4 };
+        uint32_t past[1] = { base + NP_PORTS * NP_RECORD };
+        CHECK(NP_RECORD == NP_MEMBERS * NP_ENTITY);
+        CHECK(np_entity_index(base, e5, 1) == 5);
+        CHECK(np_entity_index(base, e0, 2) == 0);
+        CHECK(np_entity_index(base, off, 1) == -1);
+        CHECK(np_entity_index(base, past, 1) == -1);
+    }
+
+    /* a team's fields, and one member's part of a team blob */
+    {
+        struct np_field mem[2] = { { 0x6C, 2 }, { 0x300, 0x10 } };     /* the second runs past */
+        struct np_field team[NP_MAX_FIELDS];
+        uint8_t rec[NP_RECORD], dst[NP_RECORD], tb[NP_MAX_MSG];
+        size_t tn;
+        int n = np_fields_team(mem, 2, team, NP_MAX_FIELDS);
+
+        CHECK(n == NP_MEMBERS);
+        CHECK(team[1].off == 0x6C + NP_ENTITY && team[3].off == 0x6C + 3 * NP_ENTITY);
+        CHECK(np_fields_team(mem, 1, team, 2) == 2);
+        n = np_fields_team(mem, 1, team, NP_MAX_FIELDS);
+        for (int i = 0; i < (int)NP_RECORD; i++)
+            rec[i] = (uint8_t)(i * 7 + 1);
+        tn = np_state_pack(rec, team, n, tb, sizeof tb);
+        CHECK(tn > 0);
+        memset(dst, 0, sizeof dst);
+        CHECK(np_state_apply_range(tb, tn, dst, NP_RECORD, 2 * NP_ENTITY, 3 * NP_ENTITY) == 1);
+        CHECK(!memcmp(dst + 2 * NP_ENTITY + 0x6C, rec + 2 * NP_ENTITY + 0x6C, 2));
+        CHECK(dst[0x6C] == 0 && dst[NP_ENTITY + 0x6C] == 0 && dst[3 * NP_ENTITY + 0x6C] == 0);
+        CHECK(np_state_apply(tb, tn, dst, NP_RECORD) == NP_MEMBERS);
+        CHECK(!memcmp(dst + 3 * NP_ENTITY + 0x6C, rec + 3 * NP_ENTITY + 0x6C, 2));
+        CHECK(np_state_apply_range(tb, tn - 1, dst, NP_RECORD, 0, NP_RECORD) == -1);
+    }
+
+    /* an item event */
+    {
+        struct np_item a, b2;
+        uint8_t ib[NP_ITEM_BYTES];
+
+        memset(&a, 0, sizeof a);
+        memset(&b2, 0, sizeof b2);
+        a.op = NP_ITEM_SPAWN; a.host_slot = 200; a.serial = 0xBEEF; a.type = 0x2A; a.variant = 7;
+        a.has_vel = 1; a.pos[0] = 0x43000000u; a.pos[2] = 0xC2C80000u; a.vel[1] = 0x3F800000u;
+        for (int i = 0; i < (int)NP_ITEM_SLOT; i++)
+            a.slot[i] = (uint8_t)(255 - i);
+        CHECK(np_item_pack(&a, ib, NP_ITEM_BYTES - 1) == 0);
+        CHECK(np_item_pack(&a, ib, sizeof ib) == NP_ITEM_BYTES);
+        CHECK(np_item_parse(ib, NP_ITEM_BYTES - 1, &b2) == 0);
+        CHECK(np_item_parse(ib, sizeof ib, &b2) == 1);
+        CHECK(memcmp(&a, &b2, sizeof a) == 0);
+        ib[0] = 9;                  /* an op this build does not know */
+        CHECK(np_item_parse(ib, sizeof ib, &b2) == 0);
+    }
+
     {
         struct np_match a, b2;
         uint8_t mb[NP_MATCH_BYTES];

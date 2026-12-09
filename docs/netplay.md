@@ -1,12 +1,16 @@
 # Online VS (netplay)
 
-Online lobbies for the VS mode, over TCP. **Milestone 2: movement, and the
-host's round.** Each player's machine runs the game and owns its own
-character: it sends where that character is, and every other machine draws
-it there. The host owns the round: its timer, round and scores are the
-match's. Shots, hits, health, items, crystals and time controls are not
-shared yet, so each machine still decides those alone and they will
-disagree.
+Online lobbies for the VS mode, over TCP. **Milestone 3: teams, health,
+loadout and items.** Each player's machine runs the game and owns its own
+team: its character and the three AI teammates (entities `4k` to `4k+3`).
+It sends where they are, their hp, the weapon in hand and its ammo, and
+its player's status (gold, each character's weapon and ammo), and every
+other machine shows them so. The host owns the round (its timer, round and
+scores are the match's) and the items: only the host drops them, and an
+item taken on one machine is gone on all. Shots and time controls are not
+shared yet: a remote player's shots are their pad's, replayed here, so a
+hit can land on one screen and miss on another; the victim's machine
+decides its own hp.
 
 ## Play
 
@@ -104,11 +108,12 @@ In your settings file, under `[mods]` (quote the keys):
 "netplay.port" = 47250
 "netplay.name" = "Sam"
 "netplay.session" = ""                # "host" or "join:<address>": no menu; RECOMP_NETPLAY wins
-"netplay.fields" = "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4"
+"netplay.fields" = "0x34+4,0xEC+24,0x130+4,0x138+4,0x140+4,0x154+4,0x3E+1,0x60+1,0x6C+2,0x209+2"
 "netplay.match_input" = "relay"       # or "none"
 "netplay.remote" = "overwrite"        # or "skip"
 "netplay.view" = "own"                # or "split"
 "netplay.host_round" = "on"           # or "off"
+"netplay.items" = "on"                # or "off"
 "netplay.owners" = ""                 # e.g. "0,1,2,3"
 "netplay.trace" = ""                  # e.g. "netplay-trace.tsv"
 "netplay.hud_trace" = ""              # e.g. 'E:\b2\hud-trace.txt': one live-round frame's HUD draws
@@ -116,13 +121,33 @@ In your settings file, under `[mods]` (quote the keys):
 
 - **prompt**: `off` leaves VS local without asking; F8 still opens the
   card.
-- **fields**: the byte ranges of a player record (`0xCD2440 + i * 0xC30`)
-  each machine sends for its own player: `off+len` or `lo-hi`. The default
-  is the movement state (`+0x34`), position and previous position
-  (`+0xEC`, `+0xF8`), velocity (`+0x130`, `+0x138`, `+0x140`) and run
-  speed (`+0x154`). Facing and animation are not in it yet: their offsets
-  are not known. Every machine applies what it receives, so the sender's
-  list is the one that counts.
+- **fields**: the byte ranges of one character (an entity,
+  `0xCD2440 + e * 0x30C`) each machine sends for every character of its
+  team: `off+len` or `lo-hi`, inside `0x30C`. A player's team is the four
+  entities from `4k` (its own character, then its AI teammates; the
+  entity's id byte over 4 is the player). The default is the movement state
+  (`+0x34`), position and previous position (`+0xEC`, `+0xF8`), velocity
+  (`+0x130`, `+0x138`, `+0x140`), run speed (`+0x154`), the weapon in hand
+  (`+0x3E`), hit-stun (`+0x60`), hp (`+0x6C`) and ammo and capacity
+  (`+0x209`). Facing and animation are not in it yet: their offsets are not
+  known. Every machine applies what it receives, so the sender's list is
+  the one that counts. A remote character's part is written after its own
+  update (`ent_player_update`); one whose update the hook never sees gets
+  it once a frame instead (the `team:` line says which ones it saw).
+- **items**: `on` (the default): only the host runs the VS item drops
+  (`sub_000929A0`, which picks the type and the place with `rand`); each
+  drop goes to the clients, which spawn it through `ent_item_spawn` and
+  copy the host's slot over theirs. Every machine watches those items: one
+  gone (picked up, vacuumed, expired) is announced and freed everywhere.
+  Two players taking the same item at once both get it (no host check
+  yet). `items:` lines every ten seconds count what was sent, spawned and
+  freed; `item state:` lines show a synced item's flags changing (how a
+  vacuumed one looks). `off`: every machine drops its own.
+- **The status block** (always on in a match): `0xE9DA40 + p * 0x2A4`, a
+  player's gold (`+0x14`) and its characters' weapons and ammo (`+0x40 +
+  c * 0x98`, weapon `+0x50`, ammo `+0x53`). Its owner sends it when it
+  changes (and every half second); the others write it over theirs each
+  frame, but for the scores, which stay the host's.
 - **match_input**: `relay` (the default) feeds the other players' pads
   to their characters in a match too, which brings their run and jump
   animations, corrected by the state every frame. `none` makes their
@@ -199,21 +224,10 @@ In your settings file, under `[mods]` (quote the keys):
 1. Facing and animation fields (from the trace), so remote players look
    right.
 2. Shots as events: "player 2 fired weapon W from here", spawned on every
+   machine, so a hit lands on every screen alike.
+3. The host checks pickups: two players taking one item at once, only the
+   first gets it. Vacuumed items (the `item state:` lines show how they
+   look) held and fired as the owner's.
+4. Time controls (PAUSE, SLOW, REW, REC) as host events applied on every
    machine.
-3. Hits decided by one machine (the shooter's or the victim's), health
-   sent by its owner.
-4. The host owns items and crystals (the timer, round and scores are
-   done); clients send "I picked up item #12" and the host answers. The
-   match log's `item:` lines (a new slot of the pool at `0xB22E68`, 256
-   x 0x6C, with its bytes) are what that layout is read from. Who spawns
-   and who frees slots comes from hooks on `ent_item_spawn` (`0x794D0`,
-   cdecl(source, vel*, type, variant), returns the slot) and
-   `ent_item_free` (`0x79D30`, the slot in ESI): in a VS stage the first
-   call from each caller and type is a `spawn:` or `free:` line (return
-   address, type, slot, serial, position), and every ten seconds of a match
-   `item calls:` counts them all (`spawn:<caller>/<type>=<n>`). The spawn
-   draws from `rand`, which is each machine's own in a match, so the same
-   drop differs between machines until the host owns it.
-5. Time controls (PAUSE, SLOW, REW, REC) as host events applied on every
-   machine.
-6. UDP for match traffic, so one lost packet does not stall the rest.
+5. UDP for match traffic, so one lost packet does not stall the rest.

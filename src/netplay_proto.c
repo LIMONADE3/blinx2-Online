@@ -96,9 +96,12 @@ size_t np_state_pack(const uint8_t *record, const struct np_field *f, int n,
     return at;
 }
 
-/* Walks a blob; with record NULL only checks it. */
-static int walk(const uint8_t *blob, size_t n, uint8_t *record, size_t rec_size)
+/* Walks a blob; with record NULL only checks it. Writes only the fields
+ * wholly inside [lo, hi). */
+static int walk(const uint8_t *blob, size_t n, uint8_t *record, size_t rec_size,
+                size_t lo, size_t hi)
 {
+    int wrote = 0;
     size_t at = 1;
     int count;
 
@@ -114,18 +117,81 @@ static int walk(const uint8_t *blob, size_t n, uint8_t *record, size_t rec_size)
         len = np_get16(blob + at + 2);
         if (len == 0 || off >= rec_size || len > rec_size - off || n - at - 4 < len)
             return -1;
-        if (record)
+        if (record && off >= lo && (size_t)off + len <= hi) {
             memcpy(record + off, blob + at + 4, len);
+            wrote++;
+        }
         at += 4u + len;
     }
-    return at == n ? count : -1;
+    if (at != n)
+        return -1;
+    return record ? wrote : count;
 }
 
 int np_state_apply(const uint8_t *blob, size_t n, uint8_t *record, size_t rec_size)
 {
-    if (walk(blob, n, NULL, rec_size) < 0)
+    return np_state_apply_range(blob, n, record, rec_size, 0, rec_size);
+}
+
+int np_state_apply_range(const uint8_t *blob, size_t n, uint8_t *record, size_t rec_size,
+                         size_t lo, size_t hi)
+{
+    if (walk(blob, n, NULL, rec_size, 0, rec_size) < 0)
         return -1;
-    return walk(blob, n, record, rec_size);
+    return walk(blob, n, record, rec_size, lo, hi);
+}
+
+int np_fields_team(const struct np_field *member, int n, struct np_field *out, int max)
+{
+    int k = 0;
+
+    for (int m = 0; m < NP_MEMBERS; m++)
+        for (int i = 0; i < n && k < max; i++) {
+            if ((uint32_t)member[i].off + member[i].len > NP_ENTITY)
+                continue;
+            out[k].off = (uint16_t)(member[i].off + m * NP_ENTITY);
+            out[k].len = member[i].len;
+            k++;
+        }
+    return k;
+}
+
+/* The host's items: a fixed layout, see netplay_proto.h. */
+size_t np_item_pack(const struct np_item *it, uint8_t *out, size_t cap)
+{
+    if (cap < NP_ITEM_BYTES)
+        return 0;
+    memset(out, 0, NP_ITEM_BYTES);
+    out[0] = it->op;
+    out[1] = it->host_slot;
+    np_put16(out + 2, it->serial);
+    out[4] = it->type;
+    out[5] = it->variant;
+    out[6] = it->has_vel;
+    for (int i = 0; i < 3; i++) {
+        np_put32(out + 12 + 4 * i, it->pos[i]);
+        np_put32(out + 24 + 4 * i, it->vel[i]);
+    }
+    memcpy(out + 36, it->slot, NP_ITEM_SLOT);
+    return NP_ITEM_BYTES;
+}
+
+int np_item_parse(const uint8_t *blob, size_t n, struct np_item *it)
+{
+    if (n < NP_ITEM_BYTES || (blob[0] != NP_ITEM_SPAWN && blob[0] != NP_ITEM_GONE))
+        return 0;
+    it->op = blob[0];
+    it->host_slot = blob[1];
+    it->serial = np_get16(blob + 2);
+    it->type = blob[4];
+    it->variant = blob[5];
+    it->has_vel = blob[6];
+    for (int i = 0; i < 3; i++) {
+        it->pos[i] = np_get32(blob + 12 + 4 * i);
+        it->vel[i] = np_get32(blob + 24 + 4 * i);
+    }
+    memcpy(it->slot, blob + 36, NP_ITEM_SLOT);
+    return 1;
 }
 
 size_t np_msg(uint8_t type, const void *payload, size_t n, uint8_t *out, size_t cap)
