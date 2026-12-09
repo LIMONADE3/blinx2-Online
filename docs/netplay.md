@@ -194,11 +194,6 @@ In your settings file, under `[mods]` (quote the keys):
   caller's return address read exactly at 0x204C above the sprite add's
   return; a downed player's countdown (sub_0020F5E0, return 0x20F7E3) is
   cut in every view but the own one.
-- `menu:` lines: online, the first VS menu (title state 20) of a run is
-  scanned (the game's .data every 4 frames); when it ends, every dword that
-  changed only a few times between small values is logged with its
-  frame=value changes, and the frames of the button presses, to find the
-  VS mode screen.
 - A character's state (+2) is sent with its fields but taken only when it
   changes on the owner's machine: a hit there puts the character in its
   hurt state on every machine, so the scream and the blink play for the

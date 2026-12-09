@@ -2405,18 +2405,10 @@ static void item_calls_log(void)
     s_api->log(&s_mod, "item calls:%s", line);
 }
 
-/* The menu scan (a diagnostic): online, in the VS menu (title state 20),
- * the game's .data is compared every MS_PERIOD frames; a dword that
- * changes only between small values (below MS_SMALL) and only a few times
- * is a screen or cursor variable. When the menu ends, each such dword's
- * changes (frame=value) are logged as menu: lines, with the frames of the
- * button presses, to find the VS mode screen (made the host's alone). */
-#include <stdlib.h>
-
 /* The VS mode screen (after character select): the VS menu's step,
  * 0xEB9E88 (the menu block's most used word), is 2 while it is up (title
- * state 20); its cursor is 0xEB9E94 (two choices). Found with the menu
- * scan: 1 then 2 as the screen opens, 1 then 0 when it is confirmed, and
+ * state 20); its cursor is 0xEB9E94 (two choices). Found with a scan of
+ * the menus (since removed): 1 then 2 as the screen opens, 1 then 0 when it is confirmed, and
  * never 2 in character or stage select. Only the host drives it. */
 #define VA_VS_MENU_STEP  0x00EB9E88u
 #define VS_STEP_MODE     2u
@@ -2425,125 +2417,6 @@ static int vs_mode_screen(void)
 {
     return s_api && s_api->mem && np_role() != NP_OFF && !s_in_match
         && rd32(0x005EB620u) == 20u && rd32(VA_VS_MENU_STEP) == VS_STEP_MODE;
-}
-#define MS_LO        0x003E14C0u    /* .data */
-#define MS_HI        0x0103DB3Cu
-#define MS_WORDS     ((MS_HI - MS_LO) / 4)
-#define MS_PERIOD    4
-#define MS_SMALL     0x40u
-#define MS_CHANGES   8
-#define MS_EVENTS    40000
-#define MS_PRESSES   96
-#define MS_LINES     2000
-/* Render and model data, which fills the log with noise. */
-#define MS_SKIP_LO   0x00880000u
-#define MS_SKIP_HI   0x009A0000u
-#define TITLE_STATE  0x005EB620u
-#define TITLE_VS     20u
-
-struct ms_event { uint32_t word, frame, value; };
-static uint8_t *s_ms_snap, *s_ms_n;     /* snapshot; changes per dword (255: a big one) */
-static struct ms_event *s_ms_ev;
-static int s_ms_nev, s_ms_npress, s_ms_done;
-static uint32_t s_ms_press[MS_PRESSES], s_ms_presses_was;
-
-static void menu_scan_report(void)
-{
-    char line[400];
-    int lines = 0;
-
-    s_api->log(&s_mod, "menu: scan of the VS menu over; %d small changes, %d presses", s_ms_nev,
-               s_ms_npress);
-    {
-        int o = snprintf(line, sizeof line, "menu: presses at frames");
-
-        for (int i = 0; i < s_ms_npress && o < (int)sizeof line - 12; i++)
-            o += snprintf(line + o, sizeof line - (size_t)o, " %u", s_ms_press[i]);
-        s_api->log(&s_mod, "%s", line);
-    }
-    for (int e = 0; e < s_ms_nev && lines < MS_LINES; e++) {
-        uint32_t w = s_ms_ev[e].word;
-        int o, first = 1;
-
-        if (s_ms_n[w] == 0 || s_ms_n[w] > MS_CHANGES
-            || (MS_LO + 4 * w >= MS_SKIP_LO && MS_LO + 4 * w < MS_SKIP_HI))
-            continue;
-        o = snprintf(line, sizeof line, "menu: %08X:", MS_LO + 4 * w);
-        for (int k = e; k < s_ms_nev && o < (int)sizeof line - 24; k++)
-            if (s_ms_ev[k].word == w) {
-                o += snprintf(line + o, sizeof line - (size_t)o, "%s f%u=%u", first ? "" : ",",
-                              s_ms_ev[k].frame, s_ms_ev[k].value);
-                first = 0;
-            }
-        s_ms_n[w] = 0;          /* logged once */
-        s_api->log(&s_mod, "%s", line);
-        lines++;
-    }
-}
-
-static void menu_scan_free(void)
-{
-    free(s_ms_snap), free(s_ms_n), free(s_ms_ev);
-    s_ms_snap = s_ms_n = NULL;
-    s_ms_ev = NULL;
-}
-
-static void menu_scan(void)
-{
-    const uint8_t *mem;
-    uint32_t presses;
-
-    if (s_ms_done)
-        return;
-    if (np_role() == NP_OFF || s_in_match || rd32(TITLE_STATE) != TITLE_VS) {
-        if (s_ms_snap) {
-            menu_scan_report();
-            menu_scan_free();
-            s_ms_done = 1;      /* once a session start */
-        }
-        return;
-    }
-    mem = at(MS_LO);
-    presses = netplay_pad_presses();
-    if (!s_ms_snap) {
-        s_ms_snap = malloc(MS_WORDS * 4);
-        s_ms_n = calloc(MS_WORDS, 1);
-        s_ms_ev = malloc(sizeof *s_ms_ev * MS_EVENTS);
-        if (!s_ms_snap || !s_ms_n || !s_ms_ev) {
-            menu_scan_free();
-            s_ms_done = 1;
-            return;
-        }
-        memcpy(s_ms_snap, mem, MS_WORDS * 4);
-        s_ms_nev = s_ms_npress = 0;
-        s_ms_presses_was = presses;
-        s_api->log(&s_mod, "menu: scanning the VS menu from frame %u", s_frame);
-        return;
-    }
-    if (presses != s_ms_presses_was && s_ms_npress < MS_PRESSES)
-        s_ms_press[s_ms_npress++] = s_frame;
-    s_ms_presses_was = presses;
-    if (s_frame % MS_PERIOD)
-        return;
-    for (uint32_t c = 0; c < MS_WORDS * 4; c += 4096) {
-        uint32_t len = MS_WORDS * 4 - c < 4096 ? MS_WORDS * 4 - c : 4096;
-
-        if (!memcmp(s_ms_snap + c, mem + c, len))
-            continue;
-        for (uint32_t b = c; b < c + len; b += 4) {
-            uint32_t was, now, w = b / 4;
-
-            memcpy(&was, s_ms_snap + b, 4);
-            memcpy(&now, mem + b, 4);
-            if (was == now)
-                continue;
-            if (was >= MS_SMALL || now >= MS_SMALL)
-                s_ms_n[w] = 255;
-            else if (s_ms_n[w] < 255 && ++s_ms_n[w] <= MS_CHANGES && s_ms_nev < MS_EVENTS)
-                s_ms_ev[s_ms_nev++] = (struct ms_event){ w, s_frame, now };
-        }
-        memcpy(s_ms_snap + c, mem + c, len);
-    }
 }
 
 /* The spawn diagnostic: at each change of the VS round or phase, and 15,
@@ -2671,7 +2544,6 @@ static void on_frame(void *user)
     }
     if (s_on)
         watch_vs(team);
-    menu_scan();
     spawn_watch();
     hit_watch();
     /* No pause online: START reads released in the round (VS phases up to
