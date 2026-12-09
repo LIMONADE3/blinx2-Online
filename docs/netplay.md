@@ -116,7 +116,7 @@ In your settings file, under `[mods]` (quote the keys):
 "netplay.items" = "on"                # or "off"
 "netplay.owners" = ""                 # e.g. "0,1,2,3"
 "netplay.trace" = ""                  # e.g. "netplay-trace.tsv"
-"netplay.hud_trace" = ""              # e.g. 'E:\b2\hud-trace.txt': one live-round frame's HUD draws
+"netplay.hud_trace" = ""              # e.g. 'E:\b2\hud-trace.txt': HUD draws, live round and a player down
 ```
 
 - **prompt**: `off` leaves VS local without asking; F8 still opens the
@@ -177,6 +177,15 @@ In your settings file, under `[mods]` (quote the keys):
 - **view**: `own` draws only this machine's player in a match, full
   screen (the default); `split` keeps the console's split screen. Live:
   it can change mid-match from the in-game menu's Mods page.
+  With `own`, online: the VS bar (the score row `sub_0020FBD0` and the
+  timer `sub_0020F820`, drawn on the split's middle line, y 240) moves to
+  the top of the screen, and the split's divider bars (`sub_0020F820`'s
+  640x8 and 8-wide quads) are not drawn. The HUD's status bar and vacuum
+  (`sub_00072010`, `sub_0006B1F0`) take this machine's player. In the shop
+  (phases 8-11) only this machine's player's shop is drawn (menu_shop's
+  draw `sub_00210FC0` draws each player's with the view index set to it),
+  and its camera (`sub_0002E240` during `menu_shop`) lands in the drawn
+  view. A `hud:` line every ten seconds counts what moved and what was cut.
 - **host_round**: `on` (the default) makes the host's round the match's.
   The VS controller (`sub_0020BE00`, run by the stage update) is a phase
   machine: a phase (`0xEB3BF4`), a round (`0xEAE7C0`), a frame counter per

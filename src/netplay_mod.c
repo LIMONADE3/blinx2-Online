@@ -724,11 +724,15 @@ static void remap_leave(void)
 
 static uint32_t s_hud_arg_at;           /* the stack argument rewritten, or 0 */
 
+static int s_shopdraw_depth;
+
 static void reader_pre(struct xbox_mod_call *c, void *user)
 {
     uint32_t va = (uint32_t)(uintptr_t)user;
     int before = s_remap_depth;
 
+    if (va == 0x00210FC0u)              /* menu_shop's draw: see sprite_pre */
+        s_shopdraw_depth++;
     remap_enter();
     if (before == 0 && s_remap_depth == 1 && !s_hud_arg_at && (va == VA_HUD_STATUS || va == VA_HUD_VACUUM) &&
         XBOX_MOD_ARG32(s_api, c, 0) == 0) {
@@ -746,7 +750,9 @@ static void hud_arg_restore(void)
 
 static void reader_post(struct xbox_mod_call *c, void *user)
 {
-    (void)c, (void)user;
+    (void)c;
+    if ((uint32_t)(uintptr_t)user == 0x00210FC0u && s_shopdraw_depth)
+        s_shopdraw_depth--;
     remap_leave();
     if (s_remap_depth == 0)
         hud_arg_restore();
@@ -1156,32 +1162,35 @@ static void watch_vs(uint32_t team)
     menu_open(NPUI_MODE);
 }
 
-/* ── mods."netplay.hud_trace": the HUD a match draws, once ────────────────
+/* ── mods."netplay.hud_trace": the HUD a match draws ─────────────────────
  *
- * Every HUD piece goes through the sprite add (sub_00042190). With a file
- * set, three seconds into a match, one frame of those calls is written
- * there: the return address, the code addresses found on the stack above
- * it (the callers), the first arguments, and the first two vertices of
- * any argument that points at memory (x, y as floats). That shows which
- * calls draw the VS bar and the timer, and where. */
+ * Every HUD piece goes through the sprite add (sub_00042190: cdecl, the
+ * vertex count first, the vertices {x, y, u, v} at ECX). With a file set,
+ * frames of those calls are written there: the return address, the code
+ * addresses found on the stack above it (the callers), the first
+ * arguments, the view index, and the vertices' box (x, y from-to, in the
+ * 640x480 HUD space). One frame two seconds into the live round, and one
+ * a second after each of the first two times a player's character is
+ * down (hp 0), for the death timer. */
 
 #define VA_SPRITE_ADD 0x00042190u
 
 static FILE *s_hud_trace;
 static uint32_t s_hud_trace_at;          /* the s_frame to trace, 0: not set */
 static int s_hud_tracing, s_hud_traced, s_hud_n;
+static uint32_t s_hud_down[NP_PORTS];   /* frames each player's character is down */
+static const char *s_hud_why = "";
 
 static int code_va(uint32_t v)
 {
     return v >= 0x00011000u && v < 0x00360000u;
 }
 
-static void sprite_pre(struct xbox_mod_call *c, void *user)
+static void sprite_trace(struct xbox_mod_call *c)
 {
-    uint32_t sp = c->esp, ret = rd32(sp);
+    uint32_t sp = c->esp, ret = rd32(sp), nv = XBOX_MOD_ARG32(s_api, c, 0), vtx = c->ecx;
     int n = 0;
 
-    (void)user;
     if (!s_hud_tracing || !s_hud_trace)
         return;
     s_hud_n++;
@@ -1196,47 +1205,238 @@ static void sprite_pre(struct xbox_mod_call *c, void *user)
     fprintf(s_hud_trace, " args");
     for (int i = 1; i <= 6; i++)
         fprintf(s_hud_trace, " %08X", rd32(sp + 4u * (uint32_t)i));
-    for (int i = 1; i <= 4; i++) {
-        uint32_t a = rd32(sp + 4u * (uint32_t)i);
-        float v[4];
-        if (a < 0x00010000u || a >= 0x04000000u || (a & 3u))
-            continue;
-        memcpy(v, at(a), 8);
-        memcpy(v + 2, at(a + 16u), 8);
-        if (v[0] == v[0] && v[0] > -2000.0f && v[0] < 2000.0f && v[1] > -2000.0f && v[1] < 2000.0f)
-            fprintf(s_hud_trace, " a%d@%08X(%.1f,%.1f)(%.1f,%.1f)", i, a, (double)v[0], (double)v[1],
-                    (double)v[2], (double)v[3]);
+    fprintf(s_hud_trace, " view %u", rd32(VA_VIEW_INDEX));
+    if (nv && nv <= 1024 && vtx >= 0x00010000u && vtx < 0x04000000u) {
+        float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+
+        for (uint32_t i = 0; i < nv; i++) {
+            float v[2];
+
+            memcpy(v, at(vtx + 16u * i), 8);
+            x0 = v[0] < x0 ? v[0] : x0;
+            x1 = v[0] > x1 ? v[0] : x1;
+            y0 = v[1] < y0 ? v[1] : y0;
+            y1 = v[1] > y1 ? v[1] : y1;
+        }
+        fprintf(s_hud_trace, " box x %.1f-%.1f y %.1f-%.1f", (double)x0, (double)x1, (double)y0, (double)y1);
     }
     fprintf(s_hud_trace, "\n");
 }
 
+/* ── the online VS HUD ──
+ *
+ * The VS bar is drawn for the split: the score row (sub_0020FBD0) and the
+ * timer (sub_0020F820) sit on the line between the views (y 240 of the
+ * 640x480 HUD space), and sub_0020F820 also draws that line: a 640x8 bar
+ * (and, for three or four players, 8-wide upright ones). With the own view
+ * the screen is one view: their sprites move up by VS_BAR_SHIFT, and the
+ * divider bars are left out.
+ *
+ * The shop (phases 8-11): menu_shop's draw (sub_00210FC0) draws every
+ * player's shop, setting the view index to each in turn; only this
+ * machine's player's is drawn. Its update points each player's camera at
+ * the player (sub_0002E240, EAX = the view), which writes only a view under
+ * the count: with the count held at 1, the joining player's never got
+ * written and the drawn view showed player 1's. During menu_shop, view 0's
+ * call is skipped on a joining machine and its own player's call runs with
+ * the count lent, then lands in the drawn view 0. */
+#define VA_VS_TIMER    0x0020F820u
+#define VA_VS_SCOREROW 0x0020FBD0u
+#define VA_MENU_SHOP   0x00210660u
+#define VA_SHOP_DRAW   0x00210FC0u
+#define VA_CAM_MODE    0x0002E240u
+#define VS_BAR_SHIFT   (-206.0f)
+#define SHIFT_MAX      256
+
+static int s_vsbar_depth, s_shop_depth, s_cam_lent;
+static uint32_t s_shift_vtx, s_shift_n, s_cam_count_was;
+static float s_shift_y[SHIFT_MAX];
+static uint32_t s_bar_moved, s_dividers_cut, s_shop_others_cut, s_shop_cams;
+
+static int own_player(void)
+{
+    int my = np_my_port();
+
+    for (int k = 0; k < n_players(); k++)
+        if (record_port(k) == my)
+            return k;
+    return -1;
+}
+
+/* An online match on the own view: the HUD is this machine's player's. */
+static int hud_online(void)
+{
+    return s_in_match && np_role() != NP_OFF && s_view_on;
+}
+
+static void vsbar_pre(struct xbox_mod_call *c, void *user)
+{
+    (void)c, (void)user;
+    s_vsbar_depth++;
+}
+
+static void vsbar_post(struct xbox_mod_call *c, void *user)
+{
+    (void)c, (void)user;
+    if (s_vsbar_depth)
+        s_vsbar_depth--;
+}
+
+static void shop_pre(struct xbox_mod_call *c, void *user)
+{
+    (void)c, (void)user;
+    s_shop_depth++;
+}
+
+static void shop_post(struct xbox_mod_call *c, void *user)
+{
+    (void)c, (void)user;
+    if (s_shop_depth)
+        s_shop_depth--;
+}
+
+static void cam_mode_pre(struct xbox_mod_call *c, void *user)
+{
+    int32_t i;
+
+    (void)user;
+    s_cam_lent = 0;
+    if (!s_shop_depth || !hud_online() || s_remap_to <= 0 || s_api->version < 12 ||
+        rd32(VA_CAM_VIEWS) != s_view_array || !s_view_array)
+        return;
+    i = (int32_t)c->in_eax;
+    if (i == 0) {
+        c->skip = 1;                    /* view 0 is this machine's player's */
+        return;
+    }
+    if (i != s_remap_to)
+        return;
+    s_cam_count_was = rd32(VA_CAM_VIEWS + 8u);
+    XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = (uint32_t)s_remap_to + 1u;
+    s_cam_lent = 1;
+}
+
+static void cam_mode_post(struct xbox_mod_call *c, void *user)
+{
+    (void)c, (void)user;
+    if (!s_cam_lent)
+        return;
+    s_cam_lent = 0;
+    XBOX_MOD_MEM32(s_api, VA_CAM_VIEWS + 8u) = s_cam_count_was;
+    memcpy(at(s_view_array), at(s_view_array + (uint32_t)s_remap_to * CAM_STATE), CAM_STATE);
+    s_shop_cams++;
+}
+
+/* A divider bar: a quad 600+ wide and at most 12 high, or the reverse. */
+static int vs_divider(uint32_t vtx, uint32_t n)
+{
+    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+
+    if (n != 4)
+        return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        float v[2];
+
+        memcpy(v, at(vtx + 16u * i), 8);
+        x0 = v[0] < x0 ? v[0] : x0;
+        x1 = v[0] > x1 ? v[0] : x1;
+        y0 = v[1] < y0 ? v[1] : y0;
+        y1 = v[1] > y1 ? v[1] : y1;
+    }
+    return (x1 - x0 >= 600.0f && y1 - y0 <= 12.0f) || (y1 - y0 >= 200.0f && x1 - x0 <= 12.0f);
+}
+
+static void sprite_pre(struct xbox_mod_call *c, void *user)
+{
+    uint32_t n = XBOX_MOD_ARG32(s_api, c, 0), vtx = c->ecx;
+
+    (void)user;
+    s_shift_n = 0;
+    sprite_trace(c);
+    if (!hud_online() || !n || n > 4096 || vtx < 0x00010000u || vtx >= 0x04000000u)
+        return;
+    if (s_shopdraw_depth && (int)rd32(VA_VIEW_INDEX) != own_player()) {
+        c->skip = 1;
+        s_shop_others_cut++;
+        return;
+    }
+    if (!s_vsbar_depth)
+        return;
+    if (vs_divider(vtx, n)) {
+        c->skip = 1;
+        s_dividers_cut++;
+        return;
+    }
+    if (n > SHIFT_MAX)
+        return;
+    for (uint32_t i = 0; i < n; i++) {
+        float y;
+
+        memcpy(&y, at(vtx + 16u * i + 4u), 4);
+        s_shift_y[i] = y;
+        y += VS_BAR_SHIFT;
+        memcpy(at(vtx + 16u * i + 4u), &y, 4);
+    }
+    s_shift_vtx = vtx;
+    s_shift_n = n;
+    s_bar_moved++;
+}
+
+static void sprite_post(struct xbox_mod_call *c, void *user)
+{
+    (void)c, (void)user;
+    for (uint32_t i = 0; i < s_shift_n; i++)
+        memcpy(at(s_shift_vtx + 16u * i + 4u), &s_shift_y[i], 4);
+    s_shift_n = 0;
+}
+
 /* From on_frame: arms the traced frame and ends it. */
+static void hud_trace_start(const char *why)
+{
+    s_hud_tracing = 1;
+    s_hud_n = 0;
+    s_hud_why = why;
+    fprintf(s_hud_trace, "# frame %u (%s): ret callers... args... view <index> box x <from-to> y <from-to>\n",
+            s_frame, why);
+}
+
 static void hud_trace_frame(void)
 {
-    if (!s_hud_trace || s_hud_traced)
+    if (!s_hud_trace || s_hud_traced >= 3)
         return;
     if (s_hud_tracing) {
         s_hud_tracing = 0;
-        s_hud_traced = 1;
-        fprintf(s_hud_trace, "# %d sprite adds in frame %u (view count %u, views wanted %u, players %u, "
-                "my view %d)\n", s_hud_n, s_hud_trace_at, rd32(VA_VIEW_COUNT), rd32(VA_VIEWS_WANTED),
-                rd32(VA_N_PLAYERS), s_remap_to);
+        s_hud_traced++;
+        fprintf(s_hud_trace, "# %d sprite adds (%s; view count %u, views wanted %u, players %u, "
+                "my view %d, phase %u)\n", s_hud_n, s_hud_why, rd32(VA_VIEW_COUNT), rd32(VA_VIEWS_WANTED),
+                rd32(VA_N_PLAYERS), s_remap_to, rd32(VA_VS_PHASE));
         fflush(s_hud_trace);
-        s_api->log(&s_mod, "hud trace: %d sprite adds written", s_hud_n);
+        s_api->log(&s_mod, "hud trace (%s): %d sprite adds written", s_hud_why, s_hud_n);
         return;
     }
     if (!s_in_match) {
         s_hud_trace_at = 0;
+        memset(s_hud_down, 0, sizeof s_hud_down);
         return;
     }
     /* Two seconds into the live round (phase 6), when the timer and the
      * scores are up: the intro before it draws neither. */
     if (!s_hud_trace_at && rd32(VA_VS_PHASE) == VS_PHASE_LIVE)
         s_hud_trace_at = s_frame + 120;
-    if (s_frame == s_hud_trace_at) {
-        s_hud_tracing = 1;
-        s_hud_n = 0;
-        fprintf(s_hud_trace, "# frame %u: ret callers... args a<n>@addr(x,y)(x,y)\n", s_frame);
+    if (s_frame == s_hud_trace_at && s_hud_traced == 0) {
+        hud_trace_start("live round");
+        return;
+    }
+    /* A second after a player's character went down: the death timer. */
+    for (int k = 0; k < n_players() && k < NP_PORTS; k++) {
+        int16_t hp;
+
+        memcpy(&hp, at(VA_PLAYERS + (uint32_t)k * NP_RECORD + 0x6Cu), 2);
+        s_hud_down[k] = hp <= 0 && rd32(VA_VS_PHASE) == VS_PHASE_LIVE ? s_hud_down[k] + 1 : 0;
+        if (s_hud_down[k] == 60 && s_hud_traced >= 1) {
+            hud_trace_start(k == own_player() ? "this machine's player down" : "another player down");
+            return;
+        }
     }
 }
 
@@ -1984,6 +2184,10 @@ static void item_sync_frame(void)
                    s_items_sent, s_items_spawned, s_items_freed, s_items_gone, s_drops_skipped,
                    np_items_dropped(), s_items_claimed, s_items_ruled, s_items_taken, s_shots_sent,
                    s_shots_here, s_fires_skipped);
+    if (s_frame % 600 == 0)
+        s_api->log(&s_mod, "hud: %u VS bar sprites moved up, %u divider bars cut, %u other players' shop"
+                   " sprites cut, %u shop cameras into the drawn view", s_bar_moved, s_dividers_cut,
+                   s_shop_others_cut, s_shop_cams);
 }
 
 /* A client in a match: the host drops the items. */
@@ -2380,9 +2584,15 @@ static int init(const struct xbox_mod_api *api)
         s_hud_trace = fopen(hud_trace, "w");
         if (!s_hud_trace)
             api->log(&s_mod, "cannot write the HUD trace %s", hud_trace);
-        else if (!api->hook(VA_SPRITE_ADD, sprite_pre, NULL, 0, NULL))
-            api->log(&s_mod, "no hook on the sprite add: no HUD trace");
     }
+    if (!api->hook(VA_SPRITE_ADD, sprite_pre, sprite_post, XBOX_MOD_HOOK_MAY_SKIP, NULL))
+        api->log(&s_mod, "no hook on the sprite add: the VS bar stays in the middle, no HUD trace");
+    if (!api->hook(VA_VS_TIMER, vsbar_pre, vsbar_post, 0, NULL)
+        || !api->hook(VA_VS_SCOREROW, vsbar_pre, vsbar_post, 0, NULL))
+        api->log(&s_mod, "the hook slots 0x0020F820 / 0x0020FBD0 are missing: the VS bar stays in the middle");
+    if (!api->hook(VA_MENU_SHOP, shop_pre, shop_post, 0, NULL)
+        || !api->hook(VA_CAM_MODE, cam_mode_pre, cam_mode_post, XBOX_MOD_HOOK_MAY_SKIP, NULL))
+        api->log(&s_mod, "the hook slots 0x00210660 / 0x0002E240 are missing: the shop shows player 1's camera");
     if (!api->hook(VA_ITEM_SPAWN, NULL, item_spawn_post, 0, NULL)
         || !api->hook(VA_ITEM_FREE, item_free_pre, NULL, 0, NULL))
         api->log(&s_mod, "no hook on the item spawn or free: no spawn: or free: lines");
