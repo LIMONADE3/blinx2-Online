@@ -60,9 +60,6 @@
    "0x000794D0",
    "0x00079D30",
    "0x000929A0",
-   "0x0020F820",
-   "0x0020FBD0",
-   "0x00210660",
    "0x0002E240"
   ],
   "signatures": {},
@@ -116,9 +113,6 @@
    "0x000794D0",
    "0x00079D30",
    "0x000929A0",
-   "0x0020F820",
-   "0x0020FBD0",
-   "0x00210660",
    "0x0002E240"
   ]
  },
@@ -646,38 +640,11 @@
    "x87_from": "override"
   },
   {
-   "entry": "0x0020F820",
-   "va": "0x0020F820",
-   "name": "sub_0020F820",
-   "signature": "",
-   "ret_pop": 0,
-   "x87": false,
-   "x87_from": "override"
-  },
-  {
-   "entry": "0x0020FBD0",
-   "va": "0x0020FBD0",
-   "name": "sub_0020FBD0",
-   "signature": "",
-   "ret_pop": 0,
-   "x87": false,
-   "x87_from": "override"
-  },
-  {
-   "entry": "0x00210660",
-   "va": "0x00210660",
-   "name": "sub_00210660",
-   "signature": "",
-   "ret_pop": 0,
-   "x87": false,
-   "x87_from": "override"
-  },
-  {
    "entry": "0x0002E240",
    "va": "0x0002E240",
    "name": "sub_0002E240",
    "signature": "",
-   "ret_pop": 0,
+   "ret_pop": 16,
    "x87": false,
    "x87_from": "override"
   }

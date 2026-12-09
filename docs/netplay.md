@@ -186,6 +186,10 @@ In your settings file, under `[mods]` (quote the keys):
   draw `sub_00210FC0` draws each player's with the view index set to it),
   and its camera (`sub_0002E240` during `menu_shop`) lands in the drawn
   view. A `hud:` line every ten seconds counts what moved and what was cut.
+  The toolkit holds 64 hooks for all mods together: netplay takes the
+  match's own (update, item spawn, fire, drops, rand) first, then the view
+  and HUD ones, and the item free's diagnostic last. A `refused, the hooks
+  are full` line at start names what did not fit.
 - **host_round**: `on` (the default) makes the host's round the match's.
   The VS controller (`sub_0020BE00`, run by the stage update) is a phase
   machine: a phase (`0xEB3BF4`), a round (`0xEAE7C0`), a frame counter per

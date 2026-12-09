@@ -1230,7 +1230,10 @@ static void sprite_trace(struct xbox_mod_call *c)
  * 640x480 HUD space), and sub_0020F820 also draws that line: a 640x8 bar
  * (and, for three or four players, 8-wide upright ones). With the own view
  * the screen is one view: their sprites move up by VS_BAR_SHIFT, and the
- * divider bars are left out.
+ * divider bars are left out. The toolkit's hooks are few (64, every mod's
+ * together), so the sprite add's pre finds those two by the return
+ * addresses of their calls on the stack, in the live round (phases 6 and
+ * 7, when the VS bar's draw calls only them), and the shop by its phases. 
  *
  * The shop (phases 8-11): menu_shop's draw (sub_00210FC0) draws every
  * player's shop, setting the view index to each in turn; only this
@@ -1240,15 +1243,23 @@ static void sprite_trace(struct xbox_mod_call *c)
  * written and the drawn view showed player 1's. During menu_shop, view 0's
  * call is skipped on a joining machine and its own player's call runs with
  * the count lent, then lands in the drawn view 0. */
-#define VA_VS_TIMER    0x0020F820u
-#define VA_VS_SCOREROW 0x0020FBD0u
-#define VA_MENU_SHOP   0x00210660u
-#define VA_SHOP_DRAW   0x00210FC0u
 #define VA_CAM_MODE    0x0002E240u
-#define VS_BAR_SHIFT   (-206.0f)
+#define VS_BAR_SHIFT   (-213.0f)
 #define SHIFT_MAX      256
+#define VS_PHASE_SHOP0 8
+#define VS_PHASE_SHOP1 11
+#define VS_PHASE_END   7
 
-static int s_vsbar_depth, s_shop_depth, s_cam_lent;
+/* sub_0020F820's and sub_0020FBD0's calls that draw, by return address;
+ * the first five are the divider bars. */
+static const uint32_t k_bar_rets[] = {
+    0x0020FAFEu, 0x0020FB2Cu, 0x0020FB61u, 0x0020FB8Fu, 0x0020FBC4u,
+    0x0020F942u, 0x0020F986u, 0x0020FA25u, 0x0020FA87u, 0x0020FAB5u, 0x0020FCBEu,
+    0x0020FCE8u, 0x0020FD32u, 0x0020FDFBu, 0x0020FE20u, 0x0020FE46u
+};
+#define BAR_DIVIDERS 5
+
+static int s_cam_lent;
 static uint32_t s_shift_vtx, s_shift_n, s_cam_count_was;
 static float s_shift_y[SHIFT_MAX];
 static uint32_t s_bar_moved, s_dividers_cut, s_shop_others_cut, s_shop_cams;
@@ -1269,30 +1280,31 @@ static int hud_online(void)
     return s_in_match && np_role() != NP_OFF && s_view_on;
 }
 
-static void vsbar_pre(struct xbox_mod_call *c, void *user)
+/* In the live round, a sprite of the VS bar: 1, or 2 for a divider bar;
+ * 0 for any other. */
+static int vs_bar_sprite(uint32_t esp)
 {
-    (void)c, (void)user;
-    s_vsbar_depth++;
+    uint32_t ph = rd32(VA_VS_PHASE);
+
+    if (ph != VS_PHASE_LIVE && ph != VS_PHASE_END)
+        return 0;
+    for (uint32_t off = 4; off < 0x400; off += 4) {
+        uint32_t v = rd32(esp + off);
+
+        if (v < 0x0020F820u || v >= 0x0020FE9Du)
+            continue;
+        for (size_t i = 0; i < sizeof k_bar_rets / sizeof k_bar_rets[0]; i++)
+            if (v == k_bar_rets[i])
+                return i < BAR_DIVIDERS ? 2 : 1;
+    }
+    return 0;
 }
 
-static void vsbar_post(struct xbox_mod_call *c, void *user)
+static int in_shop(void)
 {
-    (void)c, (void)user;
-    if (s_vsbar_depth)
-        s_vsbar_depth--;
-}
+    uint32_t ph = rd32(VA_VS_PHASE);
 
-static void shop_pre(struct xbox_mod_call *c, void *user)
-{
-    (void)c, (void)user;
-    s_shop_depth++;
-}
-
-static void shop_post(struct xbox_mod_call *c, void *user)
-{
-    (void)c, (void)user;
-    if (s_shop_depth)
-        s_shop_depth--;
+    return ph >= VS_PHASE_SHOP0 && ph <= VS_PHASE_SHOP1;
 }
 
 static void cam_mode_pre(struct xbox_mod_call *c, void *user)
@@ -1301,7 +1313,7 @@ static void cam_mode_pre(struct xbox_mod_call *c, void *user)
 
     (void)user;
     s_cam_lent = 0;
-    if (!s_shop_depth || !hud_online() || s_remap_to <= 0 || s_api->version < 12 ||
+    if (!in_shop() || !hud_online() || s_remap_to <= 0 || s_api->version < 12 ||
         rd32(VA_CAM_VIEWS) != s_view_array || !s_view_array)
         return;
     i = (int32_t)c->in_eax;
@@ -1349,6 +1361,7 @@ static int vs_divider(uint32_t vtx, uint32_t n)
 static void sprite_pre(struct xbox_mod_call *c, void *user)
 {
     uint32_t n = XBOX_MOD_ARG32(s_api, c, 0), vtx = c->ecx;
+    int bar;
 
     (void)user;
     s_shift_n = 0;
@@ -1360,9 +1373,10 @@ static void sprite_pre(struct xbox_mod_call *c, void *user)
         s_shop_others_cut++;
         return;
     }
-    if (!s_vsbar_depth)
+    bar = vs_bar_sprite(c->esp);
+    if (!bar)
         return;
-    if (vs_divider(vtx, n)) {
+    if (bar == 2 || vs_divider(vtx, n)) {
         c->skip = 1;
         s_dividers_cut++;
         return;
@@ -2567,6 +2581,18 @@ static int init(const struct xbox_mod_api *api)
         api->log(&s_mod, "no hook on ent_player_update (0x%08X): no online play", VA_PLAYER_UPDATE);
         return 1;
     }
+    /* The match's own hooks first: the toolkit holds 64 hooks for every
+     * mod together, and the view and HUD ones below are cosmetic. */
+    if (!api->hook(VA_ITEM_SPAWN, NULL, item_spawn_post, 0, NULL))
+        api->log(&s_mod, "no hook on the item spawn: the host's drops and new shots stay local");
+    if (!api->hook(VA_FIRE, fire_pre, fire_post, XBOX_MOD_HOOK_MAY_SKIP, NULL))
+        api->log(&s_mod, "the hook slot 0x001A0260 is missing (game.toml [mods] hook_functions): shots stay local");
+    if (!api->hook(VA_ITEM_DROPS, item_drops_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
+        api->log(&s_mod, "no hook on the item drops (0x%08X): every machine drops its own items",
+                 VA_ITEM_DROPS);
+    if (!api->hook(VA_RAND, rand_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
+        api->log(&s_mod, "no hook on rand (0x%08X): the menus' random picks are each machine's own",
+                 VA_RAND);
     {
         int missing = 0;
         if (!api->hook(VA_STAGE_RENDER, render_pre, render_post, 0, NULL))
@@ -2587,23 +2613,12 @@ static int init(const struct xbox_mod_api *api)
     }
     if (!api->hook(VA_SPRITE_ADD, sprite_pre, sprite_post, XBOX_MOD_HOOK_MAY_SKIP, NULL))
         api->log(&s_mod, "no hook on the sprite add: the VS bar stays in the middle, no HUD trace");
-    if (!api->hook(VA_VS_TIMER, vsbar_pre, vsbar_post, 0, NULL)
-        || !api->hook(VA_VS_SCOREROW, vsbar_pre, vsbar_post, 0, NULL))
-        api->log(&s_mod, "the hook slots 0x0020F820 / 0x0020FBD0 are missing: the VS bar stays in the middle");
-    if (!api->hook(VA_MENU_SHOP, shop_pre, shop_post, 0, NULL)
-        || !api->hook(VA_CAM_MODE, cam_mode_pre, cam_mode_post, XBOX_MOD_HOOK_MAY_SKIP, NULL))
-        api->log(&s_mod, "the hook slots 0x00210660 / 0x0002E240 are missing: the shop shows player 1's camera");
-    if (!api->hook(VA_ITEM_SPAWN, NULL, item_spawn_post, 0, NULL)
-        || !api->hook(VA_ITEM_FREE, item_free_pre, NULL, 0, NULL))
-        api->log(&s_mod, "no hook on the item spawn or free: no spawn: or free: lines");
-    if (!api->hook(VA_FIRE, fire_pre, fire_post, XBOX_MOD_HOOK_MAY_SKIP, NULL))
-        api->log(&s_mod, "the hook slot 0x001A0260 is missing (game.toml [mods] hook_functions): shots stay local");
-    if (!api->hook(VA_ITEM_DROPS, item_drops_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
-        api->log(&s_mod, "no hook on the item drops (0x%08X): every machine drops its own items",
-                 VA_ITEM_DROPS);
-    if (!api->hook(VA_RAND, rand_pre, NULL, XBOX_MOD_HOOK_MAY_SKIP, NULL))
-        api->log(&s_mod, "no hook on rand (0x%08X): the menus' random picks are each machine's own",
-                 VA_RAND);
+    if (!api->hook(VA_CAM_MODE, cam_mode_pre, cam_mode_post, XBOX_MOD_HOOK_MAY_SKIP, NULL))
+        api->log(&s_mod, "the hook slot 0x0002E240 is missing: the shop shows player 1's camera");
+    /* The free's diagnostic (free: and item calls: lines) is the first to
+     * go when the hooks run short: it changes nothing. */
+    if (!api->hook(VA_ITEM_FREE, item_free_pre, NULL, 0, NULL))
+        api->log(&s_mod, "no hook on the item free: no free: lines");
     api->on_enable(on_enable, NULL);
     s_act_menu = api->control_action(&k_desc, CTL_MENU);
     if (trace[0]) {
